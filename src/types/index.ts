@@ -15,6 +15,8 @@ import type { TextPartInput, FilePartInput } from "@opencode-ai/sdk";
 export interface FallbackModel {
   providerID: string;
   modelID: string;
+  /** OpenCode v2 only: models sharing a group share one quota and cool down together. */
+  group?: string;
 }
 
 /**
@@ -33,6 +35,13 @@ export type FallbackMode = "cycle" | "stop" | "retry-last" | "wait";
  * cooldown, as in "wait" mode.
  */
 export type OtherModelsMode = "ignore" | "wait";
+
+/**
+ * Which sessions the OpenCode v2 entry acts on:
+ * - "all": every session (default)
+ * - "subagents": only sessions that have a parent session
+ */
+export type FallbackScope = "all" | "subagents";
 
 /**
  * Headless mode behavior on rate limit:
@@ -319,6 +328,9 @@ export interface PluginConfig {
   enabled: boolean;
   fallbackMode: FallbackMode;
   otherModels?: OtherModelsMode;
+  fallbackScope?: FallbackScope;
+  /** OpenCode v2 only: agent name globs (`*` matches any run of characters) left untouched. */
+  excludeAgents?: string[];
   headlessOnRateLimit?: HeadlessOnRateLimit;
   maxSubagentDepth?: number;
   enableSubagentFallback?: boolean;
@@ -673,6 +685,11 @@ export const VALID_FALLBACK_MODES: FallbackMode[] = ["cycle", "stop", "retry-las
  * Valid otherModels options (OpenCode v2)
  */
 export const VALID_OTHER_MODELS: OtherModelsMode[] = ["ignore", "wait"];
+
+/**
+ * Valid fallbackScope options (OpenCode v2)
+ */
+export const VALID_FALLBACK_SCOPES: FallbackScope[] = ["all", "subagents"];
 
 /**
  * Valid headless on rate limit options

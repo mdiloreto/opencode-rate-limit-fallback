@@ -97,6 +97,34 @@ was still deciding on.
 }
 ```
 
+Three more optional keys apply to the OpenCode v2 entry only; without them
+nothing changes:
+
+- `fallbackModels[].group`: models that share one quota. A quota error (HTTP
+  429, or a rate-limit/quota message) on a model with a `group` cools the whole
+  group for every session, for `cooldownMs` or the provider's `retryAfterMs`
+  when it is longer (at most one hour). While it cools, other models of the
+  group are skipped in the chain, and when none is left the chain counts as
+  exhausted and `fallbackMode` decides, waiting at least the remaining cooldown.
+  Transient errors ("Endpoint is unavailable", "Upstream request failed", a bare
+  "try again later") still fall back but do not cool the group.
+- `fallbackScope`: `"all"` (default) or `"subagents"`, which acts only on
+  sessions that have a parent session and leaves the rest to OpenCode.
+- `excludeAgents`: agent-name globs (`*` matches any run of characters, the rest
+  is literal) whose sessions are left to OpenCode, in either scope.
+
+```json
+{
+  "fallbackScope": "subagents",
+  "excludeAgents": ["review-*"],
+  "fallbackModels": [
+    { "providerID": "opencode", "modelID": "glm-5.3-flash-free", "group": "zen" },
+    { "providerID": "opencode", "modelID": "deepseek-v4.1-flash-free", "group": "zen" },
+    { "providerID": "opencode-go", "modelID": "kimi-k3", "group": "go" }
+  ]
+}
+```
+
 OpenCode will automatically install the plugin on startup.
 
 This release is tested with OpenCode `1.18.16`. Older OpenCode releases may
@@ -172,8 +200,10 @@ Create a configuration file at one of these locations:
   | `cooldownMs` | number | `60000` | Cooldown period (ms) before retrying a rate-limited model |
   | `fallbackMode` | string | `"cycle"` | Behavior when all models are exhausted (see below) |
   | `otherModels` | string | `"ignore"` | OpenCode v2 only: a session whose model is not in `fallbackModels` is left to OpenCode (`"ignore"`) or retried on its own model after a cooldown (`"wait"`) |
+  | `fallbackScope` | string | `"all"` | OpenCode v2 only: act on every session (`"all"`) or only on sessions with a parent session (`"subagents"`) |
+  | `excludeAgents` | string[] | none | OpenCode v2 only: agent-name globs (`*` = any run of characters) whose sessions are left untouched |
   | `headlessOnRateLimit` | string | `undefined` | Headless mode behavior on rate limit (see below) |
-  | `fallbackModels` | array | See below | List of fallback models in priority order |
+  | `fallbackModels` | array | See below | List of fallback models in priority order; OpenCode v2 also reads an optional `group` per model (models sharing one quota) |
   | `maxSubagentDepth` | number | `10` | Maximum nesting depth for subagent hierarchies |
    | `enableSubagentFallback` | boolean | `true` | Enable/disable fallback for subagent sessions |
   | `retryPolicy` | object | See below | Retry policy configuration (see below) |

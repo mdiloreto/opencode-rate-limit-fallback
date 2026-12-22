@@ -188,4 +188,18 @@ describe('config utilities', () => {
     expect(validateConfig({ otherModels: 'sleep' } as unknown as Partial<PluginConfig>).otherModels).toBeUndefined();
     expect(validateConfig({}).otherModels).toBeUndefined();
   });
+
+  it('keeps a valid fallbackScope value and drops an invalid one', () => {
+    expect(validateConfig({ fallbackScope: 'subagents' }).fallbackScope).toBe('subagents');
+    expect(validateConfig({ fallbackScope: 'all' }).fallbackScope).toBe('all');
+    expect(validateConfig({ fallbackScope: 'roots' } as unknown as Partial<PluginConfig>).fallbackScope).toBeUndefined();
+    expect(validateConfig({}).fallbackScope).toBeUndefined();
+  });
+
+  it('keeps non-blank excludeAgents strings and drops everything else', () => {
+    expect(validateConfig({ excludeAgents: ['hi-*', 'build'] }).excludeAgents).toEqual(['hi-*', 'build']);
+    expect(validateConfig({ excludeAgents: ['ok', '  ', '', 3, null] } as unknown as Partial<PluginConfig>).excludeAgents).toEqual(['ok']);
+    expect(validateConfig({ excludeAgents: 'build' } as unknown as Partial<PluginConfig>).excludeAgents).toBeUndefined();
+    expect(validateConfig({}).excludeAgents).toBeUndefined();
+  });
 });

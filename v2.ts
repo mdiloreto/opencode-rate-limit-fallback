@@ -5,6 +5,8 @@ type RetryError = {
   readonly type?: string;
   readonly message?: string;
   readonly status?: number;
+  /** How long the provider asked to wait, when it said. */
+  readonly retryAfterMs?: number;
 };
 
 type ModelRef = {
@@ -15,6 +17,8 @@ type ModelRef = {
 
 type RetryEvent = {
   readonly sessionID: string;
+  /** Agent that ran the request that failed. */
+  readonly agent?: string;
   /** Model of the request that failed. Present on OpenCode v2 GA. */
   readonly model?: ModelRef;
   readonly error: RetryError;
@@ -47,7 +51,7 @@ type V2Context = {
     }): Promise<unknown>;
     // Optional so a host without model switching still gets wait behaviour.
     switchModel?(input: { sessionID: string; model: ModelRef }): Promise<unknown>;
-    get?(input: { sessionID: string }): Promise<{ readonly model?: ModelRef } | undefined>;
+    get?(input: { sessionID: string }): Promise<{ readonly model?: ModelRef; readonly parentID?: string } | undefined>;
   };
   readonly event?: {
     subscribe(options?: { signal?: AbortSignal }): AsyncIterable<SessionEvent>;
@@ -64,13 +68,20 @@ const MAX_BACKOFF_MS = 60 * 60 * 1000;
 /** Delay before retrying on a freshly selected fallback model. */
 const SWITCH_DELAY_MS = 1000;
 
-const RETRYABLE_ERROR_PATTERNS = [
+// A quota error means the provider's quota is spent, so every model sharing
+// that quota (a fallback model's `group`) is spent too.
+const QUOTA_ERROR_PATTERNS = [
   /\b429\b/i,
   /rate[\s_-]*limit/i,
   /too many requests/i,
   /quota/i,
   /usage limit/i,
   /resource[\s_-]*exhausted/i,
+];
+
+const RETRYABLE_ERROR_PATTERNS = [
+  ...QUOTA_ERROR_PATTERNS,
+  // Retried like a quota error, but says nothing about the quota on its own.
   /try again later/i,
   // Transient upstream failures that OpenCode classifies as ProviderInternal
   // (for example "Error from provider (Console Go): Upstream request failed:
@@ -88,6 +99,20 @@ function isRetryableError(value: unknown): boolean {
   return RETRYABLE_ERROR_PATTERNS.some((pattern) => pattern.test(text));
 }
 
+function isQuotaError(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  const error = value as RetryError;
+  if (error.status === 429) return true;
+  const text = `${error.type ?? ""} ${error.message ?? ""}`;
+  return QUOTA_ERROR_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+/** `*` matches any run of characters; everything else is literal. */
+function globToRegExp(glob: string): RegExp {
+  const literal = glob.split("*").map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  return new RegExp(`^${literal.join("[\\s\\S]*")}$`);
+}
+
 function effectiveCooldown(cooldownMs: number | undefined): number {
   return Math.max(1000, cooldownMs ?? 60000);
 }
@@ -102,6 +127,10 @@ function sameModel(a: ModelRef | undefined, b: ModelRef | undefined): boolean {
   // the chain is keyed by provider + model, so a session on glm-5.3#high must
   // still match a variant-less glm-5.3 chain entry and fall back.
   return a !== undefined && b !== undefined && a.providerID === b.providerID && a.id === b.id;
+}
+
+function groupName(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
 }
 
 function toModelRef(model: FallbackModel): ModelRef {
@@ -151,15 +180,22 @@ export default {
     // to OpenCode unless otherModels is "wait".
     const mode = config.fallbackMode;
     const otherModels = config.otherModels ?? "ignore";
-    const fallbacks = mode === "wait" ? [] : (config.fallbackModels ?? [])
-      .filter((model) => typeof model?.providerID === "string" && typeof model?.modelID === "string")
-      .map(toModelRef);
+    const chainModels = mode === "wait" ? [] : (config.fallbackModels ?? [])
+      .filter((model) => typeof model?.providerID === "string" && typeof model?.modelID === "string");
+    const fallbacks = chainModels.map(toModelRef);
     if (mode !== "wait" && fallbacks.length === 0 && otherModels !== "wait") return;
     const handles = (model: ModelRef | undefined) =>
       mode === "wait" || otherModels === "wait" || fallbacks.some((candidate) => sameModel(candidate, model));
     const cooldownMs = effectiveCooldown(config.cooldownMs);
+    const subagentsOnly = config.fallbackScope === "subagents";
+    const excludedAgents = (config.excludeAgents ?? [])
+      .filter((glob) => typeof glob === "string" && glob.trim().length > 0)
+      .map(globToRegExp);
     const resumeTimers = new Map<string, ReturnType<typeof setTimeout>>();
     const streaks = new Map<string, Streak>();
+    // Group -> time until which its shared quota counts as spent. One map for
+    // every session: the quota belongs to the provider, not to a session.
+    const groupCooldowns = new Map<string, number>();
 
     // Cancellation. Handlers await the host (session.get, switchModel) and
     // resume later, so clearing the timers that exist when the user stops a
@@ -180,6 +216,41 @@ export default {
       return epoch;
     };
     const isCurrent = (sessionID: string, epoch: object) => !disposed && epochs.get(sessionID) === epoch;
+
+    const groupOf = (model: ModelRef | undefined): string | undefined =>
+      groupName(chainModels.find((candidate) => sameModel(toModelRef(candidate), model))?.group);
+
+    // Milliseconds left of the group cooldown of `model`, 0 when it has none.
+    const remainingCooldown = (model: ModelRef | undefined): number => {
+      const group = groupOf(model);
+      const until = group === undefined ? undefined : groupCooldowns.get(group);
+      if (group === undefined || until === undefined) return 0;
+      const remaining = until - Date.now();
+      if (remaining <= 0) groupCooldowns.delete(group);
+      return Math.max(0, remaining);
+    };
+
+    const coolGroup = (model: ModelRef | undefined, error: RetryError | undefined) => {
+      const group = groupOf(model);
+      if (group === undefined || !isQuotaError(error)) return;
+      const retryAfter = error?.retryAfterMs;
+      const asked = typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 0;
+      const until = Date.now() + Math.max(cooldownMs, Math.min(MAX_BACKOFF_MS, asked));
+      if (until > (groupCooldowns.get(group) ?? 0)) groupCooldowns.set(group, until);
+    };
+
+    // Sessions that are not acted on are left exactly as OpenCode decided.
+    const isExcluded = (agent: string | undefined) =>
+      agent !== undefined && excludedAgents.some((pattern) => pattern.test(agent));
+
+    const isSubagent = async (sessionID: string): Promise<boolean> => {
+      try {
+        const parentID = context.session.get ? (await context.session.get({ sessionID }))?.parentID : undefined;
+        return typeof parentID === "string" && parentID.length > 0;
+      } catch {
+        return false;
+      }
+    };
 
     const cancelResume = (sessionID: string) => {
       const previous = resumeTimers.get(sessionID);
@@ -257,7 +328,9 @@ export default {
         position = 0;
       }
 
-      let next: ModelRef | undefined = streak.chain[position + 1];
+      // Later entries sharing a spent quota are skipped; none left means the
+      // chain is exhausted. A rejected switch still waits instead of trying on.
+      let next: ModelRef | undefined = streak.chain.slice(position + 1).find((model) => remainingCooldown(model) === 0);
       let delay = SWITCH_DELAY_MS;
       if (next !== undefined && !(await switchModel(sessionID, next))) next = undefined;
       if (!isCurrent(sessionID, epoch)) return undefined;
@@ -272,6 +345,8 @@ export default {
           if (!isCurrent(sessionID, epoch)) return undefined;
         }
       }
+      // Never retry a model before its shared quota may be back.
+      delay = Math.max(delay, remainingCooldown(next ?? failed));
       if (next !== undefined) streak.selected = next;
       return { retry: true, delay };
     };
@@ -289,9 +364,17 @@ export default {
 
     const retryRegistration = await context.session.hook("retry", async (event) => {
       if (!isRetryableError(event.error) || !handles(event.model)) return;
-      cancelResume(event.sessionID);
-      const decision = await decide(event.sessionID, event.model, epochOf(event.sessionID));
+      const epoch = epochOf(event.sessionID);
+      if (isExcluded(event.agent)) return;
+      if (subagentsOnly && !(await isSubagent(event.sessionID))) return;
       // A turn whose fallback was cancelled meanwhile is not retried on its behalf.
+      if (!isCurrent(event.sessionID, epoch)) {
+        event.decision = { retry: false };
+        return;
+      }
+      cancelResume(event.sessionID);
+      coolGroup(event.model, event.error);
+      const decision = await decide(event.sessionID, event.model, epoch);
       event.decision = decision ?? { retry: false };
     });
 
@@ -319,6 +402,7 @@ export default {
       const epoch = epochOf(sessionID);
       const failed = (await currentModel(sessionID)) ?? streak.selected ?? streak.original;
       if (!isCurrent(sessionID, epoch) || !handles(failed)) return;
+      coolGroup(failed, event.data?.error);
       const decision = await decide(sessionID, failed, epoch);
       if (decision?.retry && isCurrent(sessionID, epoch)) scheduleResume(sessionID, decision.delay, epoch);
     };
@@ -344,6 +428,7 @@ export default {
       for (const timer of resumeTimers.values()) clearTimeout(timer);
       resumeTimers.clear();
       streaks.clear();
+      groupCooldowns.clear();
       epochs.clear();
       await promptRegistration.dispose();
       await retryRegistration.dispose();
