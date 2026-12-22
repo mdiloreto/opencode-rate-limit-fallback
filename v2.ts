@@ -91,21 +91,16 @@ const RETRYABLE_ERROR_PATTERNS = [
   /upstream request failed/i,
 ];
 
-function isRetryableError(value: unknown): boolean {
+function matchesError(value: unknown, patterns: readonly RegExp[]): boolean {
   if (!value || typeof value !== "object") return false;
   const error = value as RetryError;
   if (error.status === 429) return true;
   const text = `${error.type ?? ""} ${error.message ?? ""}`;
-  return RETRYABLE_ERROR_PATTERNS.some((pattern) => pattern.test(text));
+  return patterns.some((pattern) => pattern.test(text));
 }
 
-function isQuotaError(value: unknown): boolean {
-  if (!value || typeof value !== "object") return false;
-  const error = value as RetryError;
-  if (error.status === 429) return true;
-  const text = `${error.type ?? ""} ${error.message ?? ""}`;
-  return QUOTA_ERROR_PATTERNS.some((pattern) => pattern.test(text));
-}
+const isRetryableError = (value: unknown) => matchesError(value, RETRYABLE_ERROR_PATTERNS);
+const isQuotaError = (value: unknown) => matchesError(value, QUOTA_ERROR_PATTERNS);
 
 /** `*` matches any run of characters; everything else is literal. */
 function globToRegExp(glob: string): RegExp {
@@ -364,6 +359,8 @@ export default {
 
     const retryRegistration = await context.session.hook("retry", async (event) => {
       if (!isRetryableError(event.error) || !handles(event.model)) return;
+      // The quota is spent whoever spent it, so sessions left alone below count too.
+      coolGroup(event.model, event.error);
       const epoch = epochOf(event.sessionID);
       if (isExcluded(event.agent)) return;
       if (subagentsOnly && !(await isSubagent(event.sessionID))) return;
@@ -373,7 +370,6 @@ export default {
         return;
       }
       cancelResume(event.sessionID);
-      coolGroup(event.model, event.error);
       const decision = await decide(event.sessionID, event.model, epoch);
       event.decision = decision ?? { retry: false };
     });
@@ -402,7 +398,8 @@ export default {
       const epoch = epochOf(sessionID);
       const failed = (await currentModel(sessionID)) ?? streak.selected ?? streak.original;
       if (!isCurrent(sessionID, epoch) || !handles(failed)) return;
-      coolGroup(failed, event.data?.error);
+      // No group cooldown here: the error may belong to the model the retry hook
+      // just switched away from, and `failed` may be a healthy one.
       const decision = await decide(sessionID, failed, epoch);
       if (decision?.retry && isCurrent(sessionID, epoch)) scheduleResume(sessionID, decision.delay, epoch);
     };

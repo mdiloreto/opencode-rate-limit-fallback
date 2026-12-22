@@ -113,6 +113,9 @@ nothing changes:
 - `excludeAgents`: agent-name globs (`*` matches any run of characters, the rest
   is literal) whose sessions are left to OpenCode, in either scope.
 
+Sessions left to OpenCode are never switched, but a quota error in one still
+cools its group for the others.
+
 ```json
 {
   "fallbackScope": "subagents",

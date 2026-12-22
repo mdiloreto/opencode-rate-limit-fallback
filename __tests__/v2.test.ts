@@ -862,14 +862,14 @@ describe("OpenCode v2 plugin", () => {
       await t.cleanup?.();
     });
 
-    it("a failed turn with a quota error cools the group", async () => {
+    it("a failed turn does not cool the group of the model just switched to", async () => {
       vi.useFakeTimers();
-      const t = await setup();
-      await t.fail("s1", TRANSIENT); // GLM -> DeepSeek, nothing cooled
-      t.get.mockResolvedValue({ model: DEEPSEEK });
+      const t = await setup({ fallbackModels: [entry(GLM, "zen"), entry(KIMI, "go"), entry(DEEPSEEK)] });
+      await t.fail("s1", QUOTA); // GLM -> Kimi, "zen" cooled
+      t.get.mockResolvedValue({ model: KIMI });
+      // OpenCode's retry ceiling ends the turn with GLM's error
       t.events.push({ type: "session.execution.failed", data: { sessionID: "s1", error: QUOTA } });
-      await vi.advanceTimersByTimeAsync(1000);
-      expect(t.prompt).toHaveBeenCalledWith({ sessionID: "s1", text: "", resume: true });
+      await vi.advanceTimersByTimeAsync(0);
       await t.fail("s2", TRANSIENT);
       expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s2", model: KIMI });
       await t.cleanup?.();
@@ -885,9 +885,9 @@ describe("OpenCode v2 plugin", () => {
         childOnly(t);
         expect(await t.fail("root-1", QUOTA)).toEqual({ retry: true, delay: 2000 });
         expect(t.switchModel).not.toHaveBeenCalled();
-        // the root failure left no streak and no group cooldown behind
+        // but the quota it found spent is skipped for the child
         expect(await t.fail("child-1", TRANSIENT)).toEqual({ retry: true, delay: 1000 });
-        expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "child-1", model: DEEPSEEK });
+        expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "child-1", model: KIMI });
         await t.cleanup?.();
       });
 
@@ -921,10 +921,6 @@ describe("OpenCode v2 plugin", () => {
         await pending;
         expect(e.decision).toEqual({ retry: false });
         expect(t.switchModel).not.toHaveBeenCalled();
-        // and the cancelled failure did not cool the group
-        t.get.mockResolvedValue({ model: GLM, parentID: "root" } as any);
-        await t.fail("s2", TRANSIENT);
-        expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s2", model: DEEPSEEK });
         await t.cleanup?.();
       });
     });
@@ -937,19 +933,19 @@ describe("OpenCode v2 plugin", () => {
         expect(await t.fail("s2", TRANSIENT, GLM, { agent: "build" })).toEqual({ retry: true, delay: 1000 });
         // the glob matches the whole name and an event without an agent is not excluded
         await t.fail("s3", TRANSIENT, GLM, { agent: "say-hi-there" });
-        expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s3", model: DEEPSEEK });
+        expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s3", model: KIMI });
         await t.fail("s4", TRANSIENT);
-        expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s4", model: DEEPSEEK });
+        expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s4", model: KIMI });
         await t.cleanup?.();
       });
 
-      it("excluded agents are left untouched in either scope and cool nothing", async () => {
+      it("excluded agents are left untouched in either scope but still report a spent quota", async () => {
         const t = await setup({ ...GROUPED, fallbackScope: "subagents", excludeAgents: ["hi-*"] });
         t.get.mockResolvedValue({ model: GLM, parentID: "root" } as any);
         expect(await t.fail("s1", QUOTA, GLM, { agent: "hi-there" })).toEqual({ retry: true, delay: 2000 });
         await t.fail("s2", TRANSIENT);
         expect(t.switchModel).toHaveBeenCalledTimes(1);
-        expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s2", model: DEEPSEEK });
+        expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s2", model: KIMI });
         await t.cleanup?.();
       });
 
