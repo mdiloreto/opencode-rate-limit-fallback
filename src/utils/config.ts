@@ -151,6 +151,8 @@ export function validateConfig(config: Partial<PluginConfig>): PluginConfig {
     excludeAgents: Array.isArray(config.excludeAgents)
       ? config.excludeAgents.filter((agent) => typeof agent === 'string' && agent.trim().length > 0)
       : undefined,
+    fallbackOnAuthError: typeof config.fallbackOnAuthError === 'boolean' ? config.fallbackOnAuthError : undefined,
+    pinSubagents: typeof config.pinSubagents === 'boolean' ? config.pinSubagents : undefined,
     maxSubagentDepth: Number.isInteger(maxSubagentDepth) && (maxSubagentDepth ?? 0) > 0
       ? maxSubagentDepth
       : DEFAULT_CONFIG.maxSubagentDepth,

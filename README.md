@@ -97,7 +97,7 @@ was still deciding on.
 }
 ```
 
-Three more optional keys apply to the OpenCode v2 entry only; without them
+Further optional keys apply to the OpenCode v2 entry only; without them
 nothing changes:
 
 - `fallbackModels[].group`: models that share one quota. A quota error (HTTP
@@ -112,6 +112,27 @@ nothing changes:
   sessions that have a parent session and leaves the rest to OpenCode.
 - `excludeAgents`: agent-name globs (`*` matches any run of characters, the rest
   is literal) whose sessions are left to OpenCode, in either scope.
+
+- `fallbackModels[].variant`: reasoning-effort variant used when the plugin
+  switches to that entry. It wins over the variant carried from the failed model
+  (without it, the failed model's variant is carried onto entries of the same
+  model). Matching a session's model to an entry still ignores the variant.
+- `fallbackOnAuthError` (default `false`): when `true`, a credential or billing
+  failure (HTTP 401, 402 or 403, or an error type of exactly `provider.auth`)
+  also falls back, and cools the failed model's group like a quota error. When no
+  other model is left, the plugin gives up (`retry: false`) in every
+  `fallbackMode`, because waiting does not repair a credential. A content-filter
+  error is never treated as an auth error, and an error that already matches the
+  retryable patterns (for example a 402 saying "quota") keeps its handling.
+- `pinSubagents` (default `false`): when `true`, a newly launched subagent
+  starts on the first `fallbackModels` entry that is usable now: its group is not
+  cooling, and the host catalogue lists it as enabled, tool-capable and, when the
+  entry has a `variant`, offering that variant. This overrides the model
+  configured on the agent itself; use `excludeAgents` to keep an agent on its own
+  model. Follow-ups to an existing subagent session and launches that name a
+  model are left alone. It applies whatever `fallbackScope` is, does nothing in
+  `fallbackMode: "wait"`, and leaves the launch untouched when the catalogue
+  cannot be read or no entry is usable.
 
 Sessions left to OpenCode are never switched, but a quota error in one still
 cools its group for the others.
@@ -205,8 +226,10 @@ Create a configuration file at one of these locations:
   | `otherModels` | string | `"ignore"` | OpenCode v2 only: a session whose model is not in `fallbackModels` is left to OpenCode (`"ignore"`) or retried on its own model after a cooldown (`"wait"`) |
   | `fallbackScope` | string | `"all"` | OpenCode v2 only: act on every session (`"all"`) or only on sessions with a parent session (`"subagents"`) |
   | `excludeAgents` | string[] | none | OpenCode v2 only: agent-name globs (`*` = any run of characters) whose sessions are left untouched |
+  | `fallbackOnAuthError` | boolean | `false` | OpenCode v2 only: also fall back on a credential or billing failure (401, 402, 403, `provider.auth`); gives up when no other model is left |
+  | `pinSubagents` | boolean | `false` | OpenCode v2 only: a new subagent starts on the first usable `fallbackModels` entry, overriding the agent's own model (see `excludeAgents`) |
   | `headlessOnRateLimit` | string | `undefined` | Headless mode behavior on rate limit (see below) |
-  | `fallbackModels` | array | See below | List of fallback models in priority order; OpenCode v2 also reads an optional `group` per model (models sharing one quota) |
+  | `fallbackModels` | array | See below | List of fallback models in priority order; OpenCode v2 also reads an optional `group` (models sharing one quota) and `variant` (reasoning-effort variant) per model |
   | `maxSubagentDepth` | number | `10` | Maximum nesting depth for subagent hierarchies |
    | `enableSubagentFallback` | boolean | `true` | Enable/disable fallback for subagent sessions |
   | `retryPolicy` | object | See below | Retry policy configuration (see below) |

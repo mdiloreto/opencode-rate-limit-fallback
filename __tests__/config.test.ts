@@ -202,4 +202,13 @@ describe('config utilities', () => {
     expect(validateConfig({ excludeAgents: 'build' } as unknown as Partial<PluginConfig>).excludeAgents).toBeUndefined();
     expect(validateConfig({}).excludeAgents).toBeUndefined();
   });
+
+  it('keeps boolean fallbackOnAuthError and pinSubagents and drops everything else', () => {
+    expect(validateConfig({ fallbackOnAuthError: true, pinSubagents: false }).fallbackOnAuthError).toBe(true);
+    expect(validateConfig({ fallbackOnAuthError: true, pinSubagents: false }).pinSubagents).toBe(false);
+    const invalid = validateConfig({ fallbackOnAuthError: 'yes', pinSubagents: 1 } as unknown as Partial<PluginConfig>);
+    expect(invalid.fallbackOnAuthError).toBeUndefined();
+    expect(invalid.pinSubagents).toBeUndefined();
+    expect(validateConfig({}).pinSubagents).toBeUndefined();
+  });
 });

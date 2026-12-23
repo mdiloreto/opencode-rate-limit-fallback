@@ -17,6 +17,8 @@ export interface FallbackModel {
   modelID: string;
   /** OpenCode v2 only: models sharing a group share one quota and cool down together. */
   group?: string;
+  /** OpenCode v2 only: reasoning-effort variant used when switching to this entry. */
+  variant?: string;
 }
 
 /**
@@ -331,6 +333,10 @@ export interface PluginConfig {
   fallbackScope?: FallbackScope;
   /** OpenCode v2 only: agent name globs (`*` matches any run of characters) left untouched. */
   excludeAgents?: string[];
+  /** OpenCode v2 only: a credential or billing failure (401/402/403, "provider.auth") also falls back. */
+  fallbackOnAuthError?: boolean;
+  /** OpenCode v2 only: a new subagent starts on the first usable fallback model. */
+  pinSubagents?: boolean;
   headlessOnRateLimit?: HeadlessOnRateLimit;
   maxSubagentDepth?: number;
   enableSubagentFallback?: boolean;

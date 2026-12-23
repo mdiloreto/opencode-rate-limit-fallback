@@ -31,6 +31,22 @@ type PromptEvent = {
   readonly prompt: { readonly text: string };
 };
 
+type ToolEvent = {
+  readonly tool: string;
+  /** The agent that called the tool: the parent, for a subagent launch. */
+  readonly agent?: string;
+  readonly sessionID: string;
+  input: unknown;
+};
+
+type CatalogModel = {
+  readonly providerID?: string;
+  readonly id?: string;
+  readonly enabled?: boolean;
+  readonly capabilities?: { readonly tools?: boolean };
+  readonly variants?: readonly ({ readonly id?: string } | string)[];
+};
+
 type Registration = { readonly dispose: () => Promise<void> | void };
 
 type V2Context = {
@@ -55,6 +71,15 @@ type V2Context = {
   };
   readonly event?: {
     subscribe(options?: { signal?: AbortSignal }): AsyncIterable<SessionEvent>;
+  };
+  readonly tool?: {
+    hook(
+      name: "execute.before",
+      callback: (event: ToolEvent) => Promise<void> | void,
+    ): Promise<Registration>;
+  };
+  readonly model?: {
+    list(): Promise<{ readonly data: readonly CatalogModel[] }>;
   };
 };
 
@@ -102,6 +127,15 @@ function matchesError(value: unknown, patterns: readonly RegExp[]): boolean {
 const isRetryableError = (value: unknown) => matchesError(value, RETRYABLE_ERROR_PATTERNS);
 const isQuotaError = (value: unknown) => matchesError(value, QUOTA_ERROR_PATTERNS);
 
+// A credential or billing failure. A content filter can answer 403 too, but
+// that is about the prompt, not about the credential.
+function isAuthError(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  const { type, status } = value as RetryError;
+  if (typeof type === "string" && /content-filter/i.test(type)) return false;
+  return status === 401 || status === 402 || status === 403 || type === "provider.auth";
+}
+
 /** `*` matches any run of characters; everything else is literal. */
 function globToRegExp(glob: string): RegExp {
   const literal = glob.split("*").map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
@@ -129,7 +163,10 @@ function groupName(value: unknown): string | undefined {
 }
 
 function toModelRef(model: FallbackModel): ModelRef {
-  return { providerID: model.providerID, id: model.modelID };
+  const variant = groupName(model.variant);
+  return variant === undefined
+    ? { providerID: model.providerID, id: model.modelID }
+    : { providerID: model.providerID, id: model.modelID, variant };
 }
 
 /**
@@ -186,6 +223,8 @@ export default {
     const excludedAgents = (config.excludeAgents ?? [])
       .filter((glob) => typeof glob === "string" && glob.trim().length > 0)
       .map(globToRegExp);
+    const fallbackOnAuthError = config.fallbackOnAuthError === true;
+    const pinSubagents = config.pinSubagents === true;
     const resumeTimers = new Map<string, ReturnType<typeof setTimeout>>();
     const streaks = new Map<string, Streak>();
     // Group -> time until which its shared quota counts as spent. One map for
@@ -225,14 +264,19 @@ export default {
       return Math.max(0, remaining);
     };
 
-    const coolGroup = (model: ModelRef | undefined, error: RetryError | undefined) => {
+    const coolGroup = (model: ModelRef | undefined, error: RetryError | undefined, auth: boolean) => {
       const group = groupOf(model);
-      if (group === undefined || !isQuotaError(error)) return;
+      if (group === undefined || !(auth || isQuotaError(error))) return;
       const retryAfter = error?.retryAfterMs;
       const asked = typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 0;
       const until = Date.now() + Math.max(cooldownMs, Math.min(MAX_BACKOFF_MS, asked));
       if (until > (groupCooldowns.get(group) ?? 0)) groupCooldowns.set(group, until);
     };
+
+    // An auth failure only counts when enabled, and an error the retryable
+    // patterns already match keeps its present handling.
+    const isAuthFailure = (error: unknown) =>
+      fallbackOnAuthError && !isRetryableError(error) && isAuthError(error);
 
     // Sessions that are not acted on are left exactly as OpenCode decided.
     const isExcluded = (agent: string | undefined) =>
@@ -312,6 +356,7 @@ export default {
       sessionID: string,
       failed: ModelRef | undefined,
       epoch: object,
+      auth: boolean,
     ): Promise<RetryEvent["decision"] | undefined> => {
       let streak = streaks.get(sessionID);
       let position = streak?.chain.findIndex((model) => sameModel(model, failed)) ?? -1;
@@ -329,6 +374,8 @@ export default {
       let delay = SWITCH_DELAY_MS;
       if (next !== undefined && !(await switchModel(sessionID, next))) next = undefined;
       if (!isCurrent(sessionID, epoch)) return undefined;
+      // Waiting does not repair a credential: with no other model left, stop.
+      if (next === undefined && auth) return { retry: false };
       if (next === undefined) {
         // Every model in the chain failed on this pass (or switching is not possible).
         if (mode === "stop" && streak.chain.length > 1) return { retry: false };
@@ -358,9 +405,10 @@ export default {
     });
 
     const retryRegistration = await context.session.hook("retry", async (event) => {
-      if (!isRetryableError(event.error) || !handles(event.model)) return;
+      const auth = isAuthFailure(event.error);
+      if (!(isRetryableError(event.error) || auth) || !handles(event.model)) return;
       // The quota is spent whoever spent it, so sessions left alone below count too.
-      coolGroup(event.model, event.error);
+      coolGroup(event.model, event.error, auth);
       const epoch = epochOf(event.sessionID);
       if (isExcluded(event.agent)) return;
       if (subagentsOnly && !(await isSubagent(event.sessionID))) return;
@@ -370,9 +418,48 @@ export default {
         return;
       }
       cancelResume(event.sessionID);
-      const decision = await decide(event.sessionID, event.model, epoch);
+      const decision = await decide(event.sessionID, event.model, epoch, auth);
       event.decision = decision ?? { retry: false };
     });
+
+    // A subagent launched without a model starts on the first usable fallback
+    // entry. OpenCode fails the launch when the model does not resolve, hence
+    // the catalogue check; anything unexpected leaves the launch untouched.
+    const isListed = (entry: ModelRef, catalogue: readonly unknown[]): boolean =>
+      catalogue.some((item) => {
+        if (!item || typeof item !== "object") return false;
+        const listed = item as CatalogModel;
+        if (listed.providerID !== entry.providerID || listed.id !== entry.id) return false;
+        if (listed.enabled === false || listed.capabilities?.tools === false) return false;
+        if (entry.variant === undefined) return true;
+        return Array.isArray(listed.variants) &&
+          listed.variants.some((variant) => (typeof variant === "string" ? variant : variant?.id) === entry.variant);
+      });
+
+    const pin = async (event: ToolEvent) => {
+      if (event.tool !== "subagent") return;
+      const input = event.input;
+      if (!input || typeof input !== "object" || Array.isArray(input)) return;
+      const { agent, model, sessionID } = input as Record<string, unknown>;
+      if (typeof agent !== "string" || isExcluded(agent)) return;
+      // A follow-up (sessionID) or an explicit model is the caller's choice.
+      if ((model !== undefined && model !== "") || (sessionID !== undefined && sessionID !== "")) return;
+      const catalogue = (await context.model?.list())?.data;
+      if (disposed || !Array.isArray(catalogue)) return;
+      const entry = fallbacks.find((candidate) => remainingCooldown(candidate) === 0 && isListed(candidate, catalogue));
+      if (entry === undefined) return;
+      const ref = `${entry.providerID}/${entry.id}`;
+      event.input = { ...input, model: entry.variant === undefined ? ref : `${ref}#${entry.variant}` };
+    };
+    const toolRegistration = pinSubagents && fallbacks.length > 0 && context.tool
+      ? await context.tool.hook("execute.before", async (event) => {
+          try {
+            await pin(event);
+          } catch {
+            // The launch goes ahead on whatever model it would have had.
+          }
+        })
+      : undefined;
 
     // OpenCode has its own ceiling on retries and fails the turn once it is
     // reached, even when this plugin asked for another try. Such a turn is
@@ -394,13 +481,14 @@ export default {
       }
       if (event.type !== "session.execution.failed") return;
       const streak = streaks.get(sessionID);
-      if (!streak || !isRetryableError(event.data?.error)) return;
+      const auth = isAuthFailure(event.data?.error);
+      if (!streak || !(isRetryableError(event.data?.error) || auth)) return;
       const epoch = epochOf(sessionID);
       const failed = (await currentModel(sessionID)) ?? streak.selected ?? streak.original;
       if (!isCurrent(sessionID, epoch) || !handles(failed)) return;
       // No group cooldown here: the error may belong to the model the retry hook
       // just switched away from, and `failed` may be a healthy one.
-      const decision = await decide(sessionID, failed, epoch);
+      const decision = await decide(sessionID, failed, epoch, auth);
       if (decision?.retry && isCurrent(sessionID, epoch)) scheduleResume(sessionID, decision.delay, epoch);
     };
     const watch = async (events: NonNullable<V2Context["event"]>) => {
@@ -429,6 +517,7 @@ export default {
       epochs.clear();
       await promptRegistration.dispose();
       await retryRegistration.dispose();
+      await toolRegistration?.dispose();
     };
   },
 };
