@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import plugin from "../v2.js";
 import { existsSync, readFileSync } from "fs";
+import { createHash } from "node:crypto";
 
 vi.mock("fs", () => ({
   existsSync: vi.fn(),
@@ -704,7 +705,7 @@ describe("OpenCode v2 plugin", () => {
       { providerID: KIMI.providerID, id: KIMI.id, variants: [] },
     ];
 
-    async function setup(extra: Record<string, unknown> = GROUPED, fallbackMode = "cycle", withTool = false) {
+    async function setup(extra: Record<string, unknown> = GROUPED, fallbackMode = "cycle", withTool = false, host: object = {}) {
       vi.mocked(existsSync).mockReturnValue(true);
       vi.mocked(readFileSync).mockReturnValue(JSON.stringify({
         enabled: true,
@@ -737,6 +738,7 @@ describe("OpenCode v2 plugin", () => {
         },
         event: events,
         ...(withTool ? { tool: { hook: toolHook }, model: { list } } : {}),
+        ...host,
       } as any);
       const event = (sessionID: string, error: object, extra: object = {}) => ({
         sessionID,
@@ -1176,6 +1178,238 @@ describe("OpenCode v2 plugin", () => {
         await running;
         expect(e.input).toBe(input);
         expect(t.toolDispose).toHaveBeenCalledOnce();
+      });
+    });
+
+    describe("credentialFingerprint", () => {
+      const KEY = "test-key-aaaa-1111";
+      const OTHER_KEY = "test-key-bbbb-2222";
+      const sha = (key: string) => createHash("sha256").update(key).digest("hex");
+      const withFp = (model: { providerID: string; id: string }, credentialFingerprint: unknown, group?: string) => ({
+        ...entry(model, group),
+        credentialFingerprint,
+      });
+      // GLM fails; DEEPSEEK is the entry under test and KIMI the one after it.
+      const chainOf = (fingerprint: unknown) => ({ fallbackModels: [entry(GLM), withFp(DEEPSEEK, fingerprint), entry(KIMI)] });
+      const STORED = { type: "credential", id: "cred-1", method: "key" };
+
+      // Answers the way OpenCode 2.6.7 does: lists wrapped in { data }, connections bare.
+      const fakeHost = (options: {
+        providers?: object[];
+        models?: object[];
+        active?: (id: string) => Promise<unknown>;
+        resolve?: (connection: unknown) => Promise<unknown>;
+      } = {}) => {
+        const providerList = vi.fn(async () => ({ data: options.providers ?? [{ id: "opencode" }] }));
+        const modelList = vi.fn(async () => ({ data: options.models ?? CATALOGUE }));
+        const active = vi.fn(options.active ?? (async () => undefined));
+        const resolve = vi.fn(options.resolve ?? (async () => undefined));
+        return {
+          providerList,
+          modelList,
+          active,
+          resolve,
+          context: { provider: { list: providerList }, model: { list: modelList }, integration: { connection: { active, resolve } } },
+        };
+      };
+      const keyResolver = (key: string) => async () => ({ type: "key", key });
+
+      const run = async (fingerprint: unknown, host: ReturnType<typeof fakeHost>, mode = "cycle") => {
+        const t = await setup(chainOf(fingerprint), mode, false, host.context);
+        const decision = await t.fail("s1", QUOTA);
+        await t.cleanup?.();
+        return { t, decision };
+      };
+      const switchedTo = (t: { switchModel: { mock: { calls: any[][] } } }) =>
+        t.switchModel.mock.calls.map((call) => (call[0] as any).model);
+
+      it("moves to the entry when the stored key has the fingerprint", async () => {
+        const host = fakeHost({ active: async () => STORED, resolve: keyResolver(KEY) });
+        const { t, decision } = await run(sha(KEY), host);
+        expect(decision).toEqual({ retry: true, delay: 1000 });
+        expect(switchedTo(t)).toEqual([DEEPSEEK]);
+        expect(host.active).toHaveBeenCalledWith("opencode");
+        expect(host.resolve).toHaveBeenCalledWith(STORED);
+      });
+
+      it("asks for the connection of the provider's integrationID", async () => {
+        const host = fakeHost({ providers: [{ id: "opencode", integrationID: "zen" }], active: async () => STORED, resolve: keyResolver(KEY) });
+        await run(sha(KEY), host);
+        expect(host.active).toHaveBeenCalledWith("zen");
+      });
+
+      it("matches the key of an env connection", async () => {
+        const env = { type: "env", name: "TEST_API_KEY" };
+        const host = fakeHost({ active: async () => env, resolve: keyResolver(KEY) });
+        const { t } = await run(sha(KEY), host);
+        expect(switchedTo(t)).toEqual([DEEPSEEK]);
+        expect(host.resolve).toHaveBeenCalledWith(env);
+      });
+
+      it("matches the key in the provider settings", async () => {
+        const host = fakeHost({ providers: [{ id: "opencode", settings: { apiKey: KEY } }] });
+        const { t } = await run(sha(KEY), host);
+        expect(switchedTo(t)).toEqual([DEEPSEEK]);
+        expect(host.resolve).not.toHaveBeenCalled();
+      });
+
+      it("lets the model's own key beat the provider's", async () => {
+        const models = [{ providerID: "opencode", id: DEEPSEEK.id, settings: { apiKey: KEY } }, ...CATALOGUE.filter((m) => m.id !== DEEPSEEK.id)];
+        const providers = [{ id: "opencode", settings: { apiKey: OTHER_KEY } }];
+        expect(switchedTo((await run(sha(KEY), fakeHost({ providers, models }))).t)).toEqual([DEEPSEEK]);
+        expect(switchedTo((await run(sha(OTHER_KEY), fakeHost({ providers, models }))).t)).toEqual([KIMI]);
+      });
+
+      it("lets the active connection beat a configured key", async () => {
+        const providers = [{ id: "opencode", settings: { apiKey: KEY } }];
+        const host = () => fakeHost({ providers, active: async () => STORED, resolve: keyResolver(OTHER_KEY) });
+        expect(switchedTo((await run(sha(KEY), host())).t)).toEqual([KIMI]);
+        expect(switchedTo((await run(sha(OTHER_KEY), host())).t)).toEqual([DEEPSEEK]);
+      });
+
+      it("skips a mismatching entry without printing any key", async () => {
+        const spies = (["log", "info", "warn", "error", "debug"] as const).map((name) => vi.spyOn(console, name).mockImplementation(() => {}));
+        const host = fakeHost({ active: async () => STORED, resolve: keyResolver(OTHER_KEY) });
+        const { t } = await run(sha(KEY), host);
+        expect(switchedTo(t)).toEqual([KIMI]);
+        const printed = JSON.stringify(spies.flatMap((spy) => spy.mock.calls));
+        expect(printed).not.toContain(KEY);
+        expect(printed).not.toContain(OTHER_KEY);
+      });
+
+      it("skips an entry using an OAuth credential and never resolves it", async () => {
+        const host = fakeHost({ active: async () => ({ type: "credential", id: "cred-2", method: "oauth" }), resolve: keyResolver(KEY) });
+        const { t } = await run(sha(KEY), host);
+        expect(switchedTo(t)).toEqual([KIMI]);
+        expect(host.resolve).not.toHaveBeenCalled();
+      });
+
+      it("skips an active connection that does not resolve to a key without falling back to the configured one", async () => {
+        const host = fakeHost({
+          providers: [{ id: "opencode", settings: { apiKey: KEY } }],
+          active: async () => STORED,
+          resolve: async () => ({ type: "external" }),
+        });
+        expect(switchedTo((await run(sha(KEY), host)).t)).toEqual([KIMI]);
+      });
+
+      it("skips a provider that gets its token from an identity", async () => {
+        const host = fakeHost({ providers: [{ id: "opencode", experimental: { identity: { id: "id-1" } }, settings: { apiKey: KEY } }] });
+        expect(switchedTo((await run(sha(KEY), host)).t)).toEqual([KIMI]);
+        expect(host.active).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ["blank", ""],
+        ["whitespace", "   "],
+        ["too short", "abc123"],
+        ["not hex", "z".repeat(64)],
+        ["too long", `${sha(KEY)}0`],
+        ["a number", 12345],
+        ["null", null],
+        ["an object", { sha: sha(KEY) }],
+      ])("skips the entry when the fingerprint is %s", async (_name, fingerprint) => {
+        const host = fakeHost({ providers: [{ id: "opencode", settings: { apiKey: KEY } }] });
+        expect(switchedTo((await run(fingerprint, host)).t)).toEqual([KIMI]);
+        expect(host.providerList).not.toHaveBeenCalled();
+      });
+
+      it("accepts an uppercase fingerprint with surrounding whitespace", async () => {
+        const host = fakeHost({ providers: [{ id: "opencode", settings: { apiKey: KEY } }] });
+        expect(switchedTo((await run(`  ${sha(KEY).toUpperCase()}\n`, host)).t)).toEqual([DEEPSEEK]);
+      });
+
+      it.each([
+        ["a provider API", { provider: undefined }],
+        ["a model API", { model: undefined }],
+        ["an integration API", { integration: undefined }],
+        ["a provider that is not listed", { providers: [{ id: "elsewhere", settings: { apiKey: KEY } }] }],
+        ["a model that is not listed", { models: [] }],
+        ["a provider list of an unexpected shape", { providers: "nope" as any }],
+        ["a key that is not a string", { providers: [{ id: "opencode", settings: { apiKey: 42 } }] }],
+        ["a provider list that throws", { providerList: async () => { throw new Error(`boom ${KEY}`); } }],
+        ["a connection lookup that throws", { active: async () => { throw new Error(`boom ${KEY}`); } }],
+        ["a resolve that throws", { active: async () => STORED, resolve: async () => { throw new Error(`boom ${KEY}`); } }],
+      ])("skips the entry when there is %s", async (_name, change: any) => {
+        const spies = (["log", "info", "warn", "error", "debug"] as const).map((name) => vi.spyOn(console, name).mockImplementation(() => {}));
+        const host = fakeHost({ providers: [{ id: "opencode", settings: { apiKey: KEY } }], ...change });
+        if (change.providerList) host.providerList.mockImplementation(change.providerList);
+        for (const api of ["provider", "model", "integration"] as const) if (api in change) delete (host.context as any)[api];
+        expect(switchedTo((await run(sha(KEY), host)).t)).toEqual([KIMI]);
+        expect(JSON.stringify(spies.flatMap((spy) => spy.mock.calls))).not.toContain(KEY);
+      });
+
+      it("makes no host call when no entry has a fingerprint", async () => {
+        const host = fakeHost();
+        const t = await setup({ ...GROUPED, pinSubagents: true }, "cycle", true, host.context);
+        await t.fail("s1", TRANSIENT);
+        expect(await t.launch({ agent: "explore", prompt: "x" })).toMatchObject({ model: expect.any(String) });
+        for (const call of [host.providerList, host.active, host.resolve]) expect(call).not.toHaveBeenCalled();
+        await t.cleanup?.();
+      });
+
+      it("makes no host call for an entry whose group is cooling", async () => {
+        const host = fakeHost();
+        const t = await setup({ fallbackModels: [entry(GLM, "zen"), withFp(DEEPSEEK, sha(KEY), "zen"), entry(KIMI, "go")] }, "cycle", false, host.context);
+        await t.fail("s1", QUOTA);
+        expect(switchedTo(t)).toEqual([KIMI]);
+        expect(host.providerList).not.toHaveBeenCalled();
+        await t.cleanup?.();
+      });
+
+      it("counts the chain as exhausted when every later entry mismatches", async () => {
+        const mismatch = () => fakeHost({ providers: [{ id: "opencode", settings: { apiKey: OTHER_KEY } }] });
+        const setupAll = (mode: string) => setup({ fallbackModels: [entry(GLM), withFp(DEEPSEEK, sha(KEY))] }, mode, false, mismatch().context);
+        const stop = await setupAll("stop");
+        expect(await stop.fail("s1", QUOTA)).toEqual({ retry: false });
+        expect(stop.switchModel).not.toHaveBeenCalled();
+        const cycle = await setupAll("cycle");
+        expect(await cycle.fail("s1", QUOTA)).toEqual({ retry: true, delay: 60000 });
+        expect(cycle.switchModel).not.toHaveBeenCalled();
+        await Promise.all([stop.cleanup?.(), cycle.cleanup?.()]);
+      });
+
+      it("makes no switch when a real prompt arrives during the check", async () => {
+        let release: (value: unknown) => void = () => {};
+        const host = fakeHost({ active: () => new Promise((resolve) => { release = resolve; }), resolve: keyResolver(KEY) });
+        const t = await setup(chainOf(sha(KEY)), "cycle", false, host.context);
+        const pending = t.fail("s1", QUOTA);
+        await vi.waitFor(() => expect(host.active).toHaveBeenCalled());
+        await t.userPrompt("s1", "hello");
+        release(STORED);
+        expect(await pending).toEqual({ retry: false });
+        expect(t.switchModel).not.toHaveBeenCalled();
+        await t.cleanup?.();
+      });
+
+      describe("with pinSubagents", () => {
+        const LAUNCH = { agent: "explore", prompt: "look around" };
+        const pinChain = (fingerprint: unknown) => ({ fallbackModels: [withFp(GLM, fingerprint), entry(DEEPSEEK)], pinSubagents: true });
+
+        it("pins the entry whose key matches", async () => {
+          const host = fakeHost({ providers: [{ id: "opencode", settings: { apiKey: KEY } }] });
+          const t = await setup(pinChain(sha(KEY)), "cycle", true, host.context);
+          expect(await t.launch({ ...LAUNCH })).toEqual({ ...LAUNCH, model: "opencode/glm-5.3-flash-free" });
+          await t.cleanup?.();
+        });
+
+        it("skips an entry whose key does not match", async () => {
+          const host = fakeHost({ providers: [{ id: "opencode", settings: { apiKey: OTHER_KEY } }] });
+          const t = await setup(pinChain(sha(KEY)), "cycle", true, host.context);
+          expect(await t.launch({ ...LAUNCH })).toEqual({ ...LAUNCH, model: "opencode/deepseek-v4.1-flash-free" });
+          await t.cleanup?.();
+        });
+
+        it("leaves the launch untouched when the plugin is disposed during the check", async () => {
+          let release: (value: unknown) => void = () => {};
+          const host = fakeHost({ active: () => new Promise((resolve) => { release = resolve; }), resolve: keyResolver(KEY) });
+          const t = await setup(pinChain(sha(KEY)), "cycle", true, host.context);
+          const launched = t.launch({ ...LAUNCH });
+          await vi.waitFor(() => expect(host.active).toHaveBeenCalled());
+          await t.cleanup?.();
+          release(STORED);
+          expect(await launched).toEqual(LAUNCH);
+        });
       });
     });
 
