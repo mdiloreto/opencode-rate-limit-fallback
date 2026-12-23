@@ -698,7 +698,13 @@ describe("OpenCode v2 plugin", () => {
     const QUOTA = { status: 429, message: "Rate limit exceeded" };
     const TRANSIENT = { message: "Upstream request failed: Endpoint is unavailable." };
 
-    async function setup(extra: Record<string, unknown> = GROUPED, fallbackMode = "cycle") {
+    const CATALOGUE = [
+      { providerID: GLM.providerID, id: GLM.id, variants: [{ id: "high" }, "low"] },
+      { providerID: DEEPSEEK.providerID, id: DEEPSEEK.id },
+      { providerID: KIMI.providerID, id: KIMI.id, variants: [] },
+    ];
+
+    async function setup(extra: Record<string, unknown> = GROUPED, fallbackMode = "cycle", withTool = false) {
       vi.mocked(existsSync).mockReturnValue(true);
       vi.mocked(readFileSync).mockReturnValue(JSON.stringify({
         enabled: true,
@@ -711,6 +717,13 @@ describe("OpenCode v2 plugin", () => {
       const get = vi.fn(async () => ({ model: GLM }));
       const prompt = vi.fn().mockResolvedValue(undefined);
       const events = eventFeed();
+      const toolDispose = vi.fn();
+      const toolHook = vi.fn(async (_name: string, callback: any) => {
+        hooks["execute.before"] = callback;
+        return { dispose: toolDispose };
+      });
+      // The host answers { location, data }, not a bare array.
+      const list = vi.fn(async (): Promise<any> => ({ data: CATALOGUE }));
       const cleanup = await plugin.setup({
         location: { directory: "/test" },
         session: {
@@ -723,6 +736,7 @@ describe("OpenCode v2 plugin", () => {
           get,
         },
         event: events,
+        ...(withTool ? { tool: { hook: toolHook }, model: { list } } : {}),
       } as any);
       const event = (sessionID: string, error: object, extra: object = {}) => ({
         sessionID,
@@ -739,7 +753,13 @@ describe("OpenCode v2 plugin", () => {
         return e.decision;
       };
       const userPrompt = (sessionID: string, text: string) => hooks.prompt({ sessionID, prompt: { text } });
-      return { switchModel, get, prompt, events, fail, event, retry: hooks.retry, userPrompt, cleanup };
+      // Launches a subagent through the execute.before hook; returns the input the tool would run with.
+      const launch = async (input: unknown, tool = "subagent") => {
+        const e = { tool, agent: "build", sessionID: "parent", input };
+        await hooks["execute.before"](e);
+        return e.input;
+      };
+      return { switchModel, get, prompt, events, fail, event, retry: hooks.retry, userPrompt, cleanup, launch, hooks, list, toolHook, toolDispose };
     }
 
     it("a quota failure skips a same-group entry and picks the next group", async () => {
@@ -873,6 +893,290 @@ describe("OpenCode v2 plugin", () => {
       await t.fail("s2", TRANSIENT);
       expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s2", model: KIMI });
       await t.cleanup?.();
+    });
+
+    describe("entry variant", () => {
+      const withVariant = (model: { providerID: string; id: string }, variant: unknown, group?: string) =>
+        ({ ...entry(model, group), variant });
+
+      it("uses the entry variant instead of the one carried from the failed model", async () => {
+        const t = await setup({ fallbackModels: [entry(GLM), withVariant({ providerID: "zai", id: GLM.id }, "max")] });
+        await t.fail("s1", QUOTA, { ...GLM, variant: "high" } as any);
+        expect(t.switchModel).toHaveBeenLastCalledWith({
+          sessionID: "s1",
+          model: { providerID: "zai", id: GLM.id, variant: "max" },
+        });
+        await t.cleanup?.();
+      });
+
+      it("still carries the failed variant onto an entry without one and onto other models as-is", async () => {
+        const t = await setup({ fallbackModels: [entry(GLM), entry({ providerID: "zai", id: GLM.id }), entry(KIMI)] });
+        await t.fail("s1", QUOTA, { ...GLM, variant: "high" } as any);
+        expect(t.switchModel).toHaveBeenLastCalledWith({
+          sessionID: "s1",
+          model: { providerID: "zai", id: GLM.id, variant: "high" },
+        });
+        await t.cleanup?.();
+      });
+
+      it("matches the session model to an entry whatever the entry variant", async () => {
+        const t = await setup({ fallbackModels: [withVariant(GLM, "low"), entry(DEEPSEEK)] });
+        expect(await t.fail("s1", QUOTA, { ...GLM, variant: "high" } as any)).toEqual({ retry: true, delay: 1000 });
+        expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s1", model: DEEPSEEK });
+        await t.cleanup?.();
+      });
+
+      it("treats a blank or non-string variant as absent", async () => {
+        const t = await setup({ fallbackModels: [entry(GLM), withVariant(DEEPSEEK, "  "), withVariant(KIMI, 5)] });
+        await t.fail("s1", QUOTA);
+        expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s1", model: DEEPSEEK });
+        await t.fail("s2", QUOTA, DEEPSEEK);
+        expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s2", model: KIMI });
+        await t.cleanup?.();
+      });
+    });
+
+    describe("fallbackOnAuthError", () => {
+      const AUTH_ERRORS = [
+        { status: 401, message: "Unauthorized" },
+        { status: 402, message: "Payment required" },
+        { status: 403, message: "Forbidden" },
+        { type: "provider.auth", message: "bad key" },
+      ];
+      const ON = { ...GROUPED, fallbackOnAuthError: true };
+
+      it("leaves 401, 402, 403 and provider.auth alone by default or when false", async () => {
+        for (const extra of [GROUPED, { ...GROUPED, fallbackOnAuthError: false }]) {
+          const t = await setup(extra);
+          for (const error of AUTH_ERRORS) {
+            expect(await t.fail("s1", error)).toEqual({ retry: true, delay: 2000 });
+          }
+          expect(t.switchModel).not.toHaveBeenCalled();
+          await t.cleanup?.();
+        }
+      });
+
+      it("switches model on each credential failure when enabled", async () => {
+        for (const error of AUTH_ERRORS) {
+          const t = await setup(ON);
+          expect(await t.fail("s1", error)).toEqual({ retry: true, delay: 1000 });
+          expect(t.switchModel).toHaveBeenCalledWith({ sessionID: "s1", model: KIMI });
+          await t.cleanup?.();
+        }
+      });
+
+      it("cools the group of the failed model like a quota error", async () => {
+        vi.useFakeTimers();
+        const t = await setup(ON);
+        await t.fail("s1", AUTH_ERRORS[0]);
+        await t.fail("s2", TRANSIENT);
+        expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s2", model: KIMI });
+        await vi.advanceTimersByTimeAsync(60000);
+        await t.fail("s3", TRANSIENT);
+        expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s3", model: DEEPSEEK });
+        await t.cleanup?.();
+      });
+
+      it("does not cool the group when disabled", async () => {
+        const t = await setup(GROUPED);
+        await t.fail("s1", AUTH_ERRORS[0]);
+        await t.fail("s2", TRANSIENT);
+        expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s2", model: DEEPSEEK });
+        await t.cleanup?.();
+      });
+
+      it("keeps the present handling of an auth status whose message matches the retryable patterns", async () => {
+        const t = await setup({ ...GROUPED, fallbackOnAuthError: true }, "cycle");
+        // quota text: a quota error, cools the group and may wait like before
+        const only = await setup({ fallbackModels: [entry(GLM, "zen")], fallbackOnAuthError: true });
+        expect(await only.fail("s1", { status: 402, message: "quota exceeded" })).toEqual({ retry: true, delay: 60000 });
+        expect(await t.fail("s2", { status: 403, message: "try again later" })).toEqual({ retry: true, delay: 1000 });
+        await only.cleanup?.();
+        await t.cleanup?.();
+      });
+
+      it.each(["cycle", "retry-last", "stop", "wait"])("gives up in %s mode when no other model is left", async (mode) => {
+        const t = await setup({ fallbackModels: [entry(GLM), entry(KIMI)], fallbackOnAuthError: true }, mode);
+        const last = mode === "wait" ? GLM : KIMI;
+        expect(await t.fail("s1", AUTH_ERRORS[1], last)).toEqual({ retry: false });
+        expect(t.switchModel).not.toHaveBeenCalled();
+        await t.cleanup?.();
+      });
+
+      it("gives up for a chain holding only the failed model", async () => {
+        const t = await setup({ fallbackModels: [entry(GLM)], fallbackOnAuthError: true });
+        expect(await t.fail("s1", AUTH_ERRORS[0])).toEqual({ retry: false });
+        await t.cleanup?.();
+      });
+
+      it("gives up when the remaining entries share the cooling group", async () => {
+        const t = await setup({ fallbackModels: [entry(GLM, "zen"), entry(DEEPSEEK, "zen")], fallbackOnAuthError: true });
+        expect(await t.fail("s1", AUTH_ERRORS[2])).toEqual({ retry: false });
+        await t.cleanup?.();
+      });
+
+      it("gives up when the switch is rejected", async () => {
+        const t = await setup(ON);
+        t.switchModel.mockRejectedValueOnce(new Error("session not found"));
+        expect(await t.fail("s1", AUTH_ERRORS[0])).toEqual({ retry: false });
+        await t.cleanup?.();
+      });
+
+      it("ignores a content-filter error whatever its status", async () => {
+        const t = await setup(ON);
+        for (const type of ["content-filter", "provider.content-filter"]) {
+          expect(await t.fail("s1", { type, status: 403, message: "blocked" })).toEqual({ retry: true, delay: 2000 });
+        }
+        expect(t.switchModel).not.toHaveBeenCalled();
+        await t.cleanup?.();
+      });
+
+      it("schedules no resume after a failed turn with an auth error and nothing left", async () => {
+        vi.useFakeTimers();
+        const t = await setup({ fallbackModels: [entry(GLM, "zen"), entry(KIMI, "go")], fallbackOnAuthError: true });
+        await t.fail("s1", QUOTA); // GLM -> Kimi, streak started
+        t.get.mockResolvedValue({ model: KIMI });
+        t.events.push({ type: "session.execution.failed", data: { sessionID: "s1", error: AUTH_ERRORS[0] } });
+        await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+        expect(t.prompt).not.toHaveBeenCalled();
+        await t.cleanup?.();
+      });
+
+      it("resumes after a failed turn with an auth error when a model is left, and not when disabled", async () => {
+        vi.useFakeTimers();
+        const on = await setup(ON);
+        await on.fail("s1", QUOTA);
+        on.get.mockResolvedValue({ model: GLM });
+        on.events.push({ type: "session.execution.failed", data: { sessionID: "s1", error: AUTH_ERRORS[0] } });
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(on.prompt).toHaveBeenCalledWith({ sessionID: "s1", text: "", resume: true });
+        const off = await setup(GROUPED);
+        await off.fail("s1", QUOTA);
+        off.events.push({ type: "session.execution.failed", data: { sessionID: "s1", error: AUTH_ERRORS[0] } });
+        await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+        expect(off.prompt).not.toHaveBeenCalled();
+        await on.cleanup?.();
+        await off.cleanup?.();
+      });
+    });
+
+    describe("pinSubagents", () => {
+      const PIN = { ...GROUPED, pinSubagents: true };
+      const LAUNCH = { agent: "explore", prompt: "look around" };
+
+      it("registers nothing by default, without a tool API, or in wait mode", async () => {
+        const off = await setup(GROUPED, "cycle", true);
+        expect(off.toolHook).not.toHaveBeenCalled();
+        const noTool = await setup(PIN, "cycle", false);
+        expect(noTool.toolHook).not.toHaveBeenCalled();
+        const wait = await setup(PIN, "wait", true);
+        expect(wait.toolHook).not.toHaveBeenCalled();
+        await Promise.all([off.cleanup?.(), noTool.cleanup?.(), wait.cleanup?.()]);
+      });
+
+      it("sets the first entry as providerID/modelID on a new subagent and leaves the original object alone", async () => {
+        const t = await setup(PIN, "cycle", true);
+        expect(t.toolHook).toHaveBeenCalledWith("execute.before", expect.any(Function));
+        const input = { ...LAUNCH };
+        expect(await t.launch(input)).toEqual({ ...LAUNCH, model: "opencode/glm-5.3-flash-free" });
+        expect(input).toEqual(LAUNCH);
+        await t.cleanup?.();
+      });
+
+      it("appends the entry variant when it has one and the catalogue lists it", async () => {
+        const t = await setup({ fallbackModels: [{ ...entry(GLM), variant: "high" }], pinSubagents: true }, "cycle", true);
+        expect(await t.launch({ ...LAUNCH, model: "" })).toEqual({ ...LAUNCH, model: "opencode/glm-5.3-flash-free#high" });
+        await t.cleanup?.();
+      });
+
+      it("acts whatever the scope and replaces an empty sessionID", async () => {
+        const t = await setup({ ...PIN, fallbackScope: "subagents" }, "cycle", true);
+        expect(await t.launch({ ...LAUNCH, sessionID: "" })).toMatchObject({ model: "opencode/glm-5.3-flash-free" });
+        await t.cleanup?.();
+      });
+
+      it("skips an entry whose group is cooling", async () => {
+        const t = await setup(PIN, "cycle", true);
+        await t.fail("s1", QUOTA); // cools "zen"
+        expect(await t.launch({ ...LAUNCH })).toEqual({ ...LAUNCH, model: "opencode-go/kimi-k3" });
+        await t.cleanup?.();
+      });
+
+      it.each([
+        ["missing", [CATALOGUE[1], CATALOGUE[2]]],
+        ["disabled", [{ ...CATALOGUE[0], enabled: false }, CATALOGUE[1]]],
+        ["tool-less", [{ ...CATALOGUE[0], capabilities: { tools: false } }, CATALOGUE[1]]],
+      ])("skips a %s entry", async (_name, catalogue) => {
+        const t = await setup(PIN, "cycle", true);
+        t.list.mockResolvedValue({ data: catalogue });
+        expect(await t.launch({ ...LAUNCH })).toEqual({ ...LAUNCH, model: "opencode/deepseek-v4.1-flash-free" });
+        await t.cleanup?.();
+      });
+
+      it("skips an entry whose variant the model does not list", async () => {
+        const t = await setup({
+          fallbackModels: [{ ...entry(GLM), variant: "max" }, { ...entry(DEEPSEEK), variant: "high" }, entry(KIMI)],
+          pinSubagents: true,
+        }, "cycle", true);
+        expect(await t.launch({ ...LAUNCH })).toEqual({ ...LAUNCH, model: "opencode-go/kimi-k3" });
+        await t.cleanup?.();
+      });
+
+      it("leaves excluded agents, explicit models, follow-ups and other tools untouched", async () => {
+        const t = await setup({ ...PIN, excludeAgents: ["review-*"] }, "cycle", true);
+        const cases: [unknown, string?][] = [
+          [{ agent: "review-x" }],
+          [{ ...LAUNCH, model: "a/b" }],
+          [{ ...LAUNCH, sessionID: "child" }],
+          [{ ...LAUNCH }, "bash"],
+          [{ prompt: "no agent" }],
+          [{ agent: 5 }],
+          ["text"],
+          [null],
+          [["subagent"]],
+        ];
+        for (const [input, tool] of cases) {
+          const out = await t.launch(input, tool);
+          expect(out).toBe(input);
+        }
+        await t.cleanup?.();
+      });
+
+      it("leaves the input untouched when the catalogue is unreadable or nothing is usable", async () => {
+        const t = await setup(PIN, "cycle", true);
+        const input = { ...LAUNCH };
+        t.list.mockRejectedValue(new Error("boom"));
+        expect(await t.launch(input)).toBe(input);
+        t.list.mockResolvedValue({ models: [] });
+        expect(await t.launch(input)).toBe(input);
+        t.list.mockResolvedValue({ data: [null, 3, {}] });
+        expect(await t.launch(input)).toBe(input);
+        t.list.mockResolvedValue({ data: [] });
+        expect(await t.launch(input)).toBe(input);
+        await t.cleanup?.();
+      });
+
+      it("never throws when the host has no model API", async () => {
+        const t = await setup(PIN, "cycle", true);
+        t.list.mockImplementation(() => { throw new Error("sync"); });
+        const input = { ...LAUNCH };
+        expect(await t.launch(input)).toBe(input);
+        await t.cleanup?.();
+      });
+
+      it("disposes its registration and leaves the input untouched when disposed during the catalogue read", async () => {
+        const t = await setup(PIN, "cycle", true);
+        let release: (value: any) => void = () => undefined;
+        t.list.mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
+        const input = { ...LAUNCH };
+        const e = { tool: "subagent", agent: "build", sessionID: "parent", input };
+        const running = t.hooks["execute.before"](e);
+        await t.cleanup?.();
+        release({ data: CATALOGUE });
+        await running;
+        expect(e.input).toBe(input);
+        expect(t.toolDispose).toHaveBeenCalledOnce();
+      });
     });
 
     describe("fallbackScope \"subagents\"", () => {
