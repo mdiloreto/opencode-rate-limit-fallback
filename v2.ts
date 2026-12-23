@@ -119,15 +119,19 @@ type SessionEvent = {
 };
 
 // Other ways a request can carry a credential besides `settings.apiKey`.
-const CREDENTIAL_SETTINGS = ["authToken", "accessToken", "gatewayApiKey"];
-const CREDENTIAL_HEADERS = ["authorization", "proxy-authorization", "x-api-key", "api-key", "x-goog-api-key"];
+const CREDENTIAL_SETTINGS = [
+  "authToken", "accessToken", "gatewayApiKey", "bearerToken", "accessKeyId", "secretAccessKey",
+  "sessionToken", "credentials", "profile",
+];
+// Gateways name their credential headers freely, so these are matched by name.
+const CREDENTIAL_HEADER = /key|token|auth|secret|credential|bearer|password|cookie|-vk$/i;
 
 function carriesOtherCredential(layer: { settings?: Record<string, unknown>; headers?: Record<string, unknown> } | undefined) {
   if (!layer) return false;
   if (CREDENTIAL_SETTINGS.some((name) => layer.settings?.[name] != null)) return true;
   const headers = layer.headers;
   return !!headers && typeof headers === "object" &&
-    Object.keys(headers).some((name) => CREDENTIAL_HEADERS.includes(name.toLowerCase()));
+    Object.keys(headers).some((name) => CREDENTIAL_HEADER.test(name));
 }
 
 const MAX_BACKOFF_MS = 60 * 60 * 1000;

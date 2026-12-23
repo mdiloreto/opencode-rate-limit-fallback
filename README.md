@@ -133,9 +133,11 @@ nothing changes:
   is hashed exactly as stored, so stray whitespace never matches. The check is
   made just before switching: a key changed after it is not caught. An entry is
   also skipped when a token or an authorization header is configured next to the
-  key, or when the variant has its own key. The hash identifies the key, so do
-  not publish it for a short or guessable one. Entries without the setting behave
-  as before. To compute the hash without the key landing in shell history:
+  key, or when the variant has its own key. Such credentials are recognised by
+  the name of the header or setting. The check covers only the key, not the
+  address it is sent to (`baseURL`). The hash identifies the key, so do not
+  publish it for a short or guessable one. Entries without the setting behave as
+  before. To compute the hash without the key landing in shell history:
 
   ```bash
   read -rs KEY && printf %s "$KEY" | sha256sum | cut -d' ' -f1; unset KEY

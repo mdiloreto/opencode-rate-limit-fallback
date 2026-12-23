@@ -863,6 +863,8 @@ describe("OpenCode v2 plugin", () => {
     });
 
     it("cycle waits at least the remaining cooldown once every remaining group is cooling", async () => {
+      // The delay is derived from two clock reads, so one elapsed millisecond would change it.
+      vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
       const t = await setup({ fallbackModels: [entry(GLM, "zen"), entry(DEEPSEEK, "zen")] });
       expect(await t.fail("s1", { ...QUOTA, retryAfterMs: 5 * 60000 })).toEqual({ retry: true, delay: 5 * 60000 });
       expect(t.switchModel).not.toHaveBeenCalled();
@@ -1385,7 +1387,7 @@ describe("OpenCode v2 plugin", () => {
       describe("what OpenCode would send", () => {
         const ZAI_GLM = { providerID: "zai", id: GLM.id };
         const providerKey = (apiKey: unknown) => [{ id: "opencode", settings: { apiKey } }];
-        const modelsWith = (patch: object) => [{ providerID: "opencode", id: DEEPSEEK.id, ...patch }, ...CATALOGUE.filter((m) => m.id !== DEEPSEEK.id)];
+        const modelsWith = (patch: object) => [{ providerID: "opencode", id: DEEPSEEK.id, variants: VARIANTS, ...patch }, ...CATALOGUE.filter((m) => m.id !== DEEPSEEK.id)];
         const chainWith = (fingerprint: unknown, variant?: string) => [entry(GLM), { ...withFp(DEEPSEEK, fingerprint), ...(variant ? { variant } : {}) }, entry(KIMI)];
         const runChain = async (fallbackModels: object[], host: ReturnType<typeof fakeHost>, failed = GLM as object) => {
           const t = await setup({ fallbackModels }, "cycle", false, host.context);
@@ -1429,10 +1431,16 @@ describe("OpenCode v2 plugin", () => {
           ["provider headers", { providers: [{ id: "opencode", settings: { apiKey: KEY }, headers: { Authorization: "Bearer t-4" } }] }],
           ["model headers", { models: modelsWith({ headers: { "X-API-Key": "t-5" } }) }],
           ["variant headers", { models: modelsWith({ variants: [{ id: "low", headers: { "x-goog-api-key": "t-6" } }] }) }],
+          ["a Portkey header", { models: modelsWith({ headers: { "x-portkey-api-key": "t-7" } }) }],
+          ["a Bifrost header", { models: modelsWith({ headers: { "x-bf-vk": "t-8" } }) }],
+          ["a Kong header", { models: modelsWith({ headers: { apikey: "t-9" } }) }],
+          ["a vendor header", { models: modelsWith({ headers: { "x-auth-token": "t-10" } }) }],
+          ["a session token setting", { providers: [{ id: "opencode", settings: { apiKey: KEY, sessionToken: "t-11" } }] }],
         ])("skips an entry with another credential in the %s", async (_name, patch: any) => {
           for (const connected of [false, true]) {
             const host = fakeHost({
               providers: providerKey(KEY),
+              models: modelsWith({}),
               ...(connected ? { active: async () => STORED, resolve: keyResolver(KEY) } : {}),
               ...patch,
             });
@@ -1445,6 +1453,16 @@ describe("OpenCode v2 plugin", () => {
           const host = fakeHost({
             providers: [{ id: "opencode", settings: { apiKey: KEY, authToken: null } }],
             models: modelsWith({ settings: { accessToken: null }, headers: { "x-trace": "1" } }),
+          });
+          expect(await runChain(chainWith(sha(KEY)), host)).toEqual([DEEPSEEK]);
+        });
+
+        it("ignores ordinary headers and settings that only look like credentials", async () => {
+          const host = fakeHost({
+            providers: [{ id: "opencode", settings: { apiKey: KEY, maxOutputTokens: 4096, promptCacheKey: "k" } }],
+            models: modelsWith({
+              headers: { "anthropic-beta": "x", "user-agent": "ua", "http-referer": "r", "x-title": "t", "x-trace": "1" },
+            }),
           });
           expect(await runChain(chainWith(sha(KEY)), host)).toEqual([DEEPSEEK]);
         });
