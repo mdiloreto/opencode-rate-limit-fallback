@@ -19,6 +19,11 @@ export interface FallbackModel {
   group?: string;
   /** OpenCode v2 only: reasoning-effort variant used when switching to this entry. */
   variant?: string;
+  /**
+   * OpenCode v2 only: SHA-256 (hex) of the API key this entry must be using. The
+   * entry is skipped while OpenCode would send a different key, or when it cannot be told.
+   */
+  credentialFingerprint?: string;
 }
 
 /**

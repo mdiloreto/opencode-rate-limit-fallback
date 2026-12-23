@@ -117,6 +117,36 @@ nothing changes:
   switches to that entry. It wins over the variant carried from the failed model
   (without it, the failed model's variant is carried onto entries of the same
   model). Matching a session's model to an entry still ignores the variant.
+- `fallbackModels[].credentialFingerprint`: the SHA-256 of the API key this
+  entry must be using, as 64 hex characters (case and surrounding whitespace do
+  not matter). It guards against a provider silently using another account's
+  key. The plugin only moves to the entry, or pins a subagent to it, while the
+  key OpenCode would send for it now has that hash; otherwise the entry is
+  skipped as if its group were cooling. It follows OpenCode's own order: the
+  provider's active connection (stored or environment key), else the key
+  configured on the model, else the one configured on the provider. It only
+  covers API keys: an OAuth or external credential, or a provider that uses an
+  identity, never matches (OAuth is not resolved, so no token is refreshed). It
+  fails closed: a fingerprint that is not 64 hex characters, or a key that
+  cannot be read from the host, skips the entry. The session's own model is not
+  checked. The key is read on each check and neither logged nor stored, and it
+  is hashed exactly as stored, so stray whitespace never matches. The check is
+  made just before switching: a key changed after it is not caught. An entry is
+  also skipped when a token or an authorization header is configured next to the
+  key, or when the variant has its own key. Such credentials are recognised by
+  the name of the header or setting. The check covers only the key, not the
+  address it is sent to (`baseURL`). The hash identifies the key, so do not
+  publish it for a short or guessable one. Entries without the setting behave as
+  before. To compute the hash without the key landing in shell history:
+
+  ```bash
+  read -rs KEY && printf %s "$KEY" | sha256sum | cut -d' ' -f1; unset KEY
+  # macOS: use `shasum -a 256 | cut -d' ' -f1` in place of sha256sum
+  ```
+
+  ```json
+  { "providerID": "example", "modelID": "example-model", "credentialFingerprint": "0000000000000000000000000000000000000000000000000000000000000000" }
+  ```
 - `fallbackOnAuthError` (default `false`): when `true`, a credential or billing
   failure (HTTP 401, 402 or 403, or an error type of exactly `provider.auth`)
   also falls back, and cools the failed model's group like a quota error. When no
@@ -229,7 +259,7 @@ Create a configuration file at one of these locations:
   | `fallbackOnAuthError` | boolean | `false` | OpenCode v2 only: also fall back on a credential or billing failure (401, 402, 403, `provider.auth`); gives up when no other model is left |
   | `pinSubagents` | boolean | `false` | OpenCode v2 only: a new subagent starts on the first usable `fallbackModels` entry, overriding the agent's own model (see `excludeAgents`) |
   | `headlessOnRateLimit` | string | `undefined` | Headless mode behavior on rate limit (see below) |
-  | `fallbackModels` | array | See below | List of fallback models in priority order; OpenCode v2 also reads an optional `group` (models sharing one quota) and `variant` (reasoning-effort variant) per model |
+  | `fallbackModels` | array | See below | List of fallback models in priority order; OpenCode v2 also reads an optional `group` (models sharing one quota), `variant` (reasoning-effort variant) and `credentialFingerprint` (SHA-256 of the API key the entry must use) per model |
   | `maxSubagentDepth` | number | `10` | Maximum nesting depth for subagent hierarchies |
    | `enableSubagentFallback` | boolean | `true` | Enable/disable fallback for subagent sessions |
   | `retryPolicy` | object | See below | Retry policy configuration (see below) |

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { loadConfig } from "./src/utils/config.js";
 import type { FallbackModel } from "./src/types/index.js";
 
@@ -44,8 +45,28 @@ type CatalogModel = {
   readonly id?: string;
   readonly enabled?: boolean;
   readonly capabilities?: { readonly tools?: boolean };
-  readonly variants?: readonly ({ readonly id?: string } | string)[];
+  readonly variants?: readonly (VariantInfo | string)[];
+  readonly settings?: Record<string, unknown>;
+  readonly headers?: Record<string, unknown>;
 };
+
+type VariantInfo = {
+  readonly id?: string;
+  readonly settings?: Record<string, unknown>;
+  readonly headers?: Record<string, unknown>;
+};
+
+type ProviderInfo = {
+  readonly id?: string;
+  readonly integrationID?: string;
+  readonly settings?: Record<string, unknown>;
+  readonly headers?: Record<string, unknown>;
+  readonly experimental?: { readonly identity?: unknown };
+};
+
+type ConnectionInfo =
+  | { readonly type: "env"; readonly name?: string }
+  | { readonly type: "credential"; readonly id?: string; readonly method?: string };
 
 type Registration = { readonly dispose: () => Promise<void> | void };
 
@@ -81,12 +102,37 @@ type V2Context = {
   readonly model?: {
     list(): Promise<{ readonly data: readonly CatalogModel[] }>;
   };
+  readonly provider?: {
+    list(): Promise<{ readonly data: readonly ProviderInfo[] }>;
+  };
+  readonly integration?: {
+    readonly connection: {
+      active(integrationID: string): Promise<ConnectionInfo | undefined>;
+      resolve(connection: ConnectionInfo): Promise<{ readonly type: string; readonly key?: string } | undefined>;
+    };
+  };
 };
 
 type SessionEvent = {
   readonly type: string;
   readonly data?: { readonly sessionID?: string; readonly error?: RetryError };
 };
+
+// Other ways a request can carry a credential besides `settings.apiKey`.
+const CREDENTIAL_SETTINGS = [
+  "authToken", "accessToken", "gatewayApiKey", "bearerToken", "accessKeyId", "secretAccessKey",
+  "sessionToken", "credentials", "profile",
+];
+// Gateways name their credential headers freely, so these are matched by name.
+const CREDENTIAL_HEADER = /key|token|auth|secret|credential|bearer|password|cookie|-vk$/i;
+
+function carriesOtherCredential(layer: { settings?: Record<string, unknown>; headers?: Record<string, unknown> } | undefined) {
+  if (!layer) return false;
+  if (CREDENTIAL_SETTINGS.some((name) => layer.settings?.[name] != null)) return true;
+  const headers = layer.headers;
+  return !!headers && typeof headers === "object" &&
+    Object.keys(headers).some((name) => CREDENTIAL_HEADER.test(name));
+}
 
 const MAX_BACKOFF_MS = 60 * 60 * 1000;
 
@@ -251,8 +297,67 @@ export default {
     };
     const isCurrent = (sessionID: string, epoch: object) => !disposed && epochs.get(sessionID) === epoch;
 
-    const groupOf = (model: ModelRef | undefined): string | undefined =>
-      groupName(chainModels.find((candidate) => sameModel(toModelRef(candidate), model))?.group);
+    const entryOf = (model: ModelRef | undefined) =>
+      chainModels.find((candidate) => sameModel(toModelRef(candidate), model));
+
+    // A model listed twice is checked by the first entry that sets a fingerprint.
+    const fingerprintOf = (model: ModelRef): unknown =>
+      chainModels.find((candidate) => sameModel(toModelRef(candidate), model) && candidate.credentialFingerprint !== undefined)
+        ?.credentialFingerprint;
+
+    const groupOf = (model: ModelRef | undefined): string | undefined => groupName(entryOf(model)?.group);
+
+    // The key OpenCode would send for `entry` now, read fresh each time since
+    // keys rotate. Undefined when it cannot be told or is not a plain API key
+    // (resolving an OAuth credential could trigger a token refresh).
+    const sentKey = async (entry: ModelRef): Promise<string | undefined> => {
+      const { provider, model, integration } = context;
+      if (!provider || !model || !integration) return undefined;
+      const [providers, models] = await Promise.all([provider.list(), model.list()]);
+      const info = Array.isArray(providers?.data)
+        ? providers.data.find((item) => item?.id === entry.providerID)
+        : undefined;
+      if (!info || info.experimental?.identity != null) return undefined;
+      const listed = Array.isArray(models?.data)
+        ? models.data.find((item) => item?.providerID === entry.providerID && item?.id === entry.id)
+        : undefined;
+      if (!listed) return undefined;
+      // OpenCode lays the chosen variant's settings and headers over the model's.
+      const chosen = entry.variant === undefined || entry.variant === "default" ? undefined : entry.variant;
+      const variant: VariantInfo | string | undefined = chosen === undefined
+        ? undefined
+        : (listed.variants ?? []).find((item: VariantInfo | string) => (typeof item === "string" ? item : item?.id) === chosen);
+      if (chosen !== undefined && variant === undefined) return undefined;
+      const own = typeof variant === "object" ? variant : undefined;
+      if (own?.settings?.apiKey !== undefined) return undefined;
+      if ([info, listed, own].some(carriesOtherCredential)) return undefined;
+      const usable = (key: unknown) => (typeof key === "string" && key.length > 0 ? key : undefined);
+      const connection = await integration.connection.active(info.integrationID ?? entry.providerID);
+      if (connection != null) {
+        if (connection.type === "credential" && connection.method !== "key") return undefined;
+        const resolved = await integration.connection.resolve(connection);
+        return resolved?.type === "key" ? usable(resolved.key) : undefined;
+      }
+      // A model-level null means no key is sent; only undefined defers to the provider.
+      return usable(listed.settings?.apiKey === undefined ? info.settings?.apiKey : listed.settings.apiKey);
+    };
+
+    // An entry with a `credentialFingerprint` is only usable while the key it
+    // would be sent has that SHA-256. A fingerprint that is present but unusable
+    // matches nothing.
+    const keyMatches = async (entry: ModelRef): Promise<boolean> => {
+      const fingerprint = fingerprintOf(entry);
+      if (fingerprint === undefined) return true;
+      const wanted = typeof fingerprint === "string" ? fingerprint.trim().toLowerCase() : "";
+      if (!/^[0-9a-f]{64}$/.test(wanted)) return false;
+      try {
+        const key = await sentKey(entry);
+        return key !== undefined && createHash("sha256").update(key).digest("hex") === wanted;
+      } catch {
+        return false;
+      }
+    };
+    const hasFingerprint = (entry: ModelRef) => fingerprintOf(entry) !== undefined;
 
     // Milliseconds left of the group cooldown of `model`, 0 when it has none.
     const remainingCooldown = (model: ModelRef | undefined): number => {
@@ -368,9 +473,21 @@ export default {
         position = 0;
       }
 
-      // Later entries sharing a spent quota are skipped; none left means the
-      // chain is exhausted. A rejected switch still waits instead of trying on.
-      let next: ModelRef | undefined = streak.chain.slice(position + 1).find((model) => remainingCooldown(model) === 0);
+      // Later entries sharing a spent quota, or whose key is not the one they
+      // must use, are skipped; none left means the chain is exhausted. A
+      // rejected switch still waits instead of trying on.
+      let next: ModelRef | undefined;
+      for (const model of streak.chain.slice(position + 1)) {
+        if (remainingCooldown(model) > 0) continue;
+        if (hasFingerprint(model)) {
+          const matches = await keyMatches(model);
+          if (!isCurrent(sessionID, epoch)) return undefined;
+          // Another session may have cooled the group while the key was read.
+          if (!matches || remainingCooldown(model) > 0) continue;
+        }
+        next = model;
+        break;
+      }
       let delay = SWITCH_DELAY_MS;
       if (next !== undefined && !(await switchModel(sessionID, next))) next = undefined;
       if (!isCurrent(sessionID, epoch)) return undefined;
@@ -446,7 +563,17 @@ export default {
       if ((model !== undefined && model !== "") || (sessionID !== undefined && sessionID !== "")) return;
       const catalogue = (await context.model?.list())?.data;
       if (disposed || !Array.isArray(catalogue)) return;
-      const entry = fallbacks.find((candidate) => remainingCooldown(candidate) === 0 && isListed(candidate, catalogue));
+      let entry: ModelRef | undefined;
+      for (const candidate of fallbacks) {
+        if (remainingCooldown(candidate) > 0 || !isListed(candidate, catalogue)) continue;
+        if (hasFingerprint(candidate)) {
+          const matches = await keyMatches(candidate);
+          if (disposed) return;
+          if (!matches || remainingCooldown(candidate) > 0) continue;
+        }
+        entry = candidate;
+        break;
+      }
       if (entry === undefined) return;
       const ref = `${entry.providerID}/${entry.id}`;
       event.input = { ...input, model: entry.variant === undefined ? ref : `${ref}#${entry.variant}` };
