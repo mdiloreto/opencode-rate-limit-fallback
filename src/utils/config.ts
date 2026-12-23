@@ -12,6 +12,7 @@ import {
   VALID_FALLBACK_MODES,
   VALID_HEADLESS_ON_RATE_LIMIT,
   VALID_OTHER_MODELS,
+  VALID_FALLBACK_SCOPES,
   VALID_RESET_INTERVALS,
   DEFAULT_RETRY_POLICY,
   VALID_RETRY_STRATEGIES,
@@ -100,6 +101,7 @@ export function validateConfig(config: Partial<PluginConfig>): PluginConfig {
   const mode = config.fallbackMode;
   const headlessOnRateLimit = config.headlessOnRateLimit;
   const otherModels = config.otherModels;
+  const fallbackScope = config.fallbackScope;
   const resetInterval = config.metrics?.resetInterval;
   const strategy = config.retryPolicy?.strategy;
   const maxSubagentDepth = config.maxSubagentDepth;
@@ -145,6 +147,10 @@ export function validateConfig(config: Partial<PluginConfig>): PluginConfig {
     fallbackMode: mode && VALID_FALLBACK_MODES.includes(mode) ? mode : DEFAULT_CONFIG.fallbackMode,
     headlessOnRateLimit: headlessOnRateLimit && VALID_HEADLESS_ON_RATE_LIMIT.includes(headlessOnRateLimit) ? headlessOnRateLimit : undefined,
     otherModels: otherModels && VALID_OTHER_MODELS.includes(otherModels) ? otherModels : undefined,
+    fallbackScope: fallbackScope && VALID_FALLBACK_SCOPES.includes(fallbackScope) ? fallbackScope : undefined,
+    excludeAgents: Array.isArray(config.excludeAgents)
+      ? config.excludeAgents.filter((agent) => typeof agent === 'string' && agent.trim().length > 0)
+      : undefined,
     maxSubagentDepth: Number.isInteger(maxSubagentDepth) && (maxSubagentDepth ?? 0) > 0
       ? maxSubagentDepth
       : DEFAULT_CONFIG.maxSubagentDepth,

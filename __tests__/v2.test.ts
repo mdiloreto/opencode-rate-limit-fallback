@@ -684,4 +684,281 @@ describe("OpenCode v2 plugin", () => {
       await t.cleanup?.();
     });
   });
+
+  describe("quota groups and session scope", () => {
+    const GLM = { providerID: "opencode", id: "glm-5.3-flash-free" };
+    const DEEPSEEK = { providerID: "opencode", id: "deepseek-v4.1-flash-free" };
+    const KIMI = { providerID: "opencode-go", id: "kimi-k3" };
+    const entry = (model: { providerID: string; id: string }, group?: string) => ({
+      providerID: model.providerID,
+      modelID: model.id,
+      ...(group === undefined ? {} : { group }),
+    });
+    const GROUPED = { fallbackModels: [entry(GLM, "zen"), entry(DEEPSEEK, "zen"), entry(KIMI, "go")] };
+    const QUOTA = { status: 429, message: "Rate limit exceeded" };
+    const TRANSIENT = { message: "Upstream request failed: Endpoint is unavailable." };
+
+    async function setup(extra: Record<string, unknown> = GROUPED, fallbackMode = "cycle") {
+      vi.mocked(existsSync).mockReturnValue(true);
+      vi.mocked(readFileSync).mockReturnValue(JSON.stringify({
+        enabled: true,
+        fallbackMode,
+        cooldownMs: 60000,
+        ...extra,
+      }));
+      const hooks: Record<string, (event: any) => Promise<void> | void> = {};
+      const switchModel = vi.fn(async () => undefined);
+      const get = vi.fn(async () => ({ model: GLM }));
+      const prompt = vi.fn().mockResolvedValue(undefined);
+      const events = eventFeed();
+      const cleanup = await plugin.setup({
+        location: { directory: "/test" },
+        session: {
+          hook: vi.fn(async (name, callback) => {
+            hooks[name] = callback;
+            return { dispose: vi.fn() };
+          }),
+          prompt,
+          switchModel,
+          get,
+        },
+        event: events,
+      } as any);
+      const event = (sessionID: string, error: object, extra: object = {}) => ({
+        sessionID,
+        model: GLM,
+        attempt: 2,
+        error,
+        decision: { retry: true, delay: 2000 } as any,
+        ...extra,
+      });
+      // Runs the retry hook for `model` failing in `sessionID` and returns the decision.
+      const fail = async (sessionID: string, error: object, model = GLM, extraEvent: object = {}) => {
+        const e = event(sessionID, error, { model, ...extraEvent });
+        await hooks.retry(e);
+        return e.decision;
+      };
+      const userPrompt = (sessionID: string, text: string) => hooks.prompt({ sessionID, prompt: { text } });
+      return { switchModel, get, prompt, events, fail, event, retry: hooks.retry, userPrompt, cleanup };
+    }
+
+    it("a quota failure skips a same-group entry and picks the next group", async () => {
+      const t = await setup();
+      expect(await t.fail("s1", QUOTA)).toEqual({ retry: true, delay: 1000 });
+      expect(t.switchModel).toHaveBeenCalledTimes(1);
+      expect(t.switchModel).toHaveBeenCalledWith({ sessionID: "s1", model: KIMI });
+      await t.cleanup?.();
+    });
+
+    it("shares the group cooldown with other sessions until it expires", async () => {
+      vi.useFakeTimers();
+      const t = await setup();
+      await t.fail("s1", QUOTA); // cools "zen" for 60s
+      expect(await t.fail("s2", TRANSIENT)).toEqual({ retry: true, delay: 1000 });
+      expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s2", model: KIMI });
+      await vi.advanceTimersByTimeAsync(59999);
+      await t.fail("s3", TRANSIENT);
+      expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s3", model: KIMI });
+      await vi.advanceTimersByTimeAsync(1);
+      await t.fail("s4", TRANSIENT);
+      expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s4", model: DEEPSEEK });
+      await t.cleanup?.();
+    });
+
+    it("does not cool the group on a transient error", async () => {
+      const t = await setup();
+      expect(await t.fail("s1", TRANSIENT)).toEqual({ retry: true, delay: 1000 });
+      expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s1", model: DEEPSEEK });
+      await t.fail("s2", { message: "Please try again later" });
+      expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s2", model: DEEPSEEK });
+      await t.fail("s3", { message: "Rate limit exceeded, try again later" }); // this one is a quota error
+      await t.fail("s4", TRANSIENT);
+      expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s4", model: KIMI });
+      await t.cleanup?.();
+    });
+
+    it("never cools a model without a group", async () => {
+      const t = await setup({ fallbackModels: [entry(GLM), entry(DEEPSEEK)] });
+      await t.fail("s1", QUOTA);
+      await t.fail("s2", TRANSIENT);
+      expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s2", model: DEEPSEEK });
+      await t.cleanup?.();
+    });
+
+    it("treats a blank or non-string group as absent", async () => {
+      const t = await setup({
+        fallbackModels: [{ ...entry(GLM), group: "  " }, { ...entry(DEEPSEEK), group: 7 }],
+      });
+      await t.fail("s1", QUOTA);
+      expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s1", model: DEEPSEEK });
+      await t.cleanup?.();
+    });
+
+    it("ignores the variant when looking up the group of the failed model", async () => {
+      const t = await setup();
+      await t.fail("s1", QUOTA, { ...GLM, variant: "high" } as any);
+      expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s1", model: KIMI });
+      await t.cleanup?.();
+    });
+
+    it("extends the cooldown with retryAfterMs and caps it at one hour", async () => {
+      vi.useFakeTimers();
+      const t = await setup();
+      await t.fail("s1", { ...QUOTA, retryAfterMs: 5 * 60000 });
+      await vi.advanceTimersByTimeAsync(5 * 60000 - 1);
+      await t.fail("s2", TRANSIENT);
+      expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s2", model: KIMI });
+      await vi.advanceTimersByTimeAsync(1);
+      await t.fail("s3", TRANSIENT);
+      expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s3", model: DEEPSEEK });
+
+      await t.fail("s4", { ...QUOTA, retryAfterMs: 10 * 3600000 });
+      await vi.advanceTimersByTimeAsync(3600000 - 1);
+      await t.fail("s5", TRANSIENT);
+      expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s5", model: KIMI });
+      await vi.advanceTimersByTimeAsync(1);
+      await t.fail("s6", TRANSIENT);
+      expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s6", model: DEEPSEEK });
+      await t.cleanup?.();
+    });
+
+    it("never shortens a recorded cooldown and ignores an unusable retryAfterMs", async () => {
+      vi.useFakeTimers();
+      const t = await setup();
+      await t.fail("s1", { ...QUOTA, retryAfterMs: 5 * 60000 });
+      await t.fail("s2", { ...QUOTA, retryAfterMs: 1000 });
+      await vi.advanceTimersByTimeAsync(2 * 60000);
+      await t.fail("s3", TRANSIENT);
+      expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s3", model: KIMI });
+      await vi.advanceTimersByTimeAsync(3 * 60000);
+      for (const retryAfterMs of [Number.NaN, -5, Number.POSITIVE_INFINITY]) {
+        await t.fail(`bad-${retryAfterMs}`, { ...QUOTA, retryAfterMs });
+        await vi.advanceTimersByTimeAsync(60000);
+        await t.fail(`after-${retryAfterMs}`, TRANSIENT);
+        expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: `after-${retryAfterMs}`, model: DEEPSEEK });
+      }
+      await t.cleanup?.();
+    });
+
+    it("cycle waits at least the remaining cooldown once every remaining group is cooling", async () => {
+      const t = await setup({ fallbackModels: [entry(GLM, "zen"), entry(DEEPSEEK, "zen")] });
+      expect(await t.fail("s1", { ...QUOTA, retryAfterMs: 5 * 60000 })).toEqual({ retry: true, delay: 5 * 60000 });
+      expect(t.switchModel).not.toHaveBeenCalled();
+      await t.cleanup?.();
+    });
+
+    it("stop gives up once every remaining group is cooling", async () => {
+      const t = await setup({ fallbackModels: [entry(GLM, "zen"), entry(DEEPSEEK, "zen")] }, "stop");
+      expect(await t.fail("s1", QUOTA)).toEqual({ retry: false });
+      expect(t.switchModel).not.toHaveBeenCalled();
+      await t.cleanup?.();
+    });
+
+    it("waits instead of trying further entries when the switch is rejected", async () => {
+      const t = await setup();
+      t.switchModel.mockRejectedValueOnce(new Error("session not found"));
+      expect(await t.fail("s1", QUOTA)).toEqual({ retry: true, delay: 60000 });
+      expect(t.switchModel).toHaveBeenCalledTimes(1);
+      await t.cleanup?.();
+    });
+
+    it("a failed turn does not cool the group of the model just switched to", async () => {
+      vi.useFakeTimers();
+      const t = await setup({ fallbackModels: [entry(GLM, "zen"), entry(KIMI, "go"), entry(DEEPSEEK)] });
+      await t.fail("s1", QUOTA); // GLM -> Kimi, "zen" cooled
+      t.get.mockResolvedValue({ model: KIMI });
+      // OpenCode's retry ceiling ends the turn with GLM's error
+      t.events.push({ type: "session.execution.failed", data: { sessionID: "s1", error: QUOTA } });
+      await vi.advanceTimersByTimeAsync(0);
+      await t.fail("s2", TRANSIENT);
+      expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s2", model: KIMI });
+      await t.cleanup?.();
+    });
+
+    describe("fallbackScope \"subagents\"", () => {
+      const childOnly = (t: Awaited<ReturnType<typeof setup>>) =>
+        t.get.mockImplementation(async ({ sessionID }: any) =>
+          sessionID.startsWith("child") ? { model: GLM, parentID: "root" } : { model: GLM });
+
+      it("leaves a root session untouched and falls back in a child session", async () => {
+        const t = await setup({ ...GROUPED, fallbackScope: "subagents" });
+        childOnly(t);
+        expect(await t.fail("root-1", QUOTA)).toEqual({ retry: true, delay: 2000 });
+        expect(t.switchModel).not.toHaveBeenCalled();
+        // but the quota it found spent is skipped for the child
+        expect(await t.fail("child-1", TRANSIENT)).toEqual({ retry: true, delay: 1000 });
+        expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "child-1", model: KIMI });
+        await t.cleanup?.();
+      });
+
+      it("leaves the session untouched when the lookup rejects or is unavailable", async () => {
+        const t = await setup({ ...GROUPED, fallbackScope: "subagents" });
+        t.get.mockRejectedValue(new Error("boom"));
+        expect(await t.fail("s1", QUOTA)).toEqual({ retry: true, delay: 2000 });
+        t.get.mockResolvedValue(undefined as any);
+        expect(await t.fail("s2", QUOTA)).toEqual({ retry: true, delay: 2000 });
+        expect(t.switchModel).not.toHaveBeenCalled();
+        await t.cleanup?.();
+      });
+
+      it("acts on every session with the default scope", async () => {
+        const t = await setup({ ...GROUPED, fallbackScope: "all" });
+        expect(await t.fail("root-1", TRANSIENT)).toEqual({ retry: true, delay: 1000 });
+        expect(t.get).not.toHaveBeenCalled();
+        await t.cleanup?.();
+      });
+
+      it("a new prompt while the scope lookup is pending yields no retry and no switch", async () => {
+        const t = await setup({ ...GROUPED, fallbackScope: "subagents" });
+        let release: () => void = () => undefined;
+        t.get.mockImplementationOnce(() => new Promise((resolve) => {
+          release = () => resolve({ model: GLM, parentID: "root" } as any);
+        }));
+        const e = t.event("child-1", QUOTA);
+        const pending = t.retry(e);
+        await t.userPrompt("child-1", "a different task");
+        release();
+        await pending;
+        expect(e.decision).toEqual({ retry: false });
+        expect(t.switchModel).not.toHaveBeenCalled();
+        await t.cleanup?.();
+      });
+    });
+
+    describe("excludeAgents", () => {
+      it("leaves a matching agent untouched and falls back for the others", async () => {
+        const t = await setup({ ...GROUPED, excludeAgents: ["hi-*"] });
+        expect(await t.fail("s1", QUOTA, GLM, { agent: "hi-there" })).toEqual({ retry: true, delay: 2000 });
+        expect(t.switchModel).not.toHaveBeenCalled();
+        expect(await t.fail("s2", TRANSIENT, GLM, { agent: "build" })).toEqual({ retry: true, delay: 1000 });
+        // the glob matches the whole name and an event without an agent is not excluded
+        await t.fail("s3", TRANSIENT, GLM, { agent: "say-hi-there" });
+        expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s3", model: KIMI });
+        await t.fail("s4", TRANSIENT);
+        expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s4", model: KIMI });
+        await t.cleanup?.();
+      });
+
+      it("excluded agents are left untouched in either scope but still report a spent quota", async () => {
+        const t = await setup({ ...GROUPED, fallbackScope: "subagents", excludeAgents: ["hi-*"] });
+        t.get.mockResolvedValue({ model: GLM, parentID: "root" } as any);
+        expect(await t.fail("s1", QUOTA, GLM, { agent: "hi-there" })).toEqual({ retry: true, delay: 2000 });
+        await t.fail("s2", TRANSIENT);
+        expect(t.switchModel).toHaveBeenCalledTimes(1);
+        expect(t.switchModel).toHaveBeenLastCalledWith({ sessionID: "s2", model: KIMI });
+        await t.cleanup?.();
+      });
+
+      it("treats regex characters in a glob as literal", async () => {
+        const t = await setup({ ...GROUPED, excludeAgents: ["a.b", "c+(d)*", "e|f"] });
+        for (const agent of ["a.b", "c+(d)-x", "e|f"]) {
+          expect(await t.fail(`ex-${agent}`, QUOTA, GLM, { agent })).toEqual({ retry: true, delay: 2000 });
+        }
+        for (const agent of ["axb", "ccd", "e", "f"]) {
+          expect(await t.fail(`in-${agent}`, TRANSIENT, GLM, { agent })).toEqual({ retry: true, delay: 1000 });
+        }
+        await t.cleanup?.();
+      });
+    });
+  });
 });
