@@ -129,12 +129,17 @@ nothing changes:
   identity, never matches (OAuth is not resolved, so no token is refreshed). It
   fails closed: a fingerprint that is not 64 hex characters, or a key that
   cannot be read from the host, skips the entry. The session's own model is not
-  checked. The key is read on each check and neither logged nor stored. Entries
-  without it behave as before. To compute the hash without the key landing in
-  shell history:
+  checked. The key is read on each check and neither logged nor stored, and it
+  is hashed exactly as stored, so stray whitespace never matches. The check is
+  made just before switching: a key changed after it is not caught. An entry is
+  also skipped when a token or an authorization header is configured next to the
+  key, or when the variant has its own key. The hash identifies the key, so do
+  not publish it for a short or guessable one. Entries without the setting behave
+  as before. To compute the hash without the key landing in shell history:
 
-  ```sh
+  ```bash
   read -rs KEY && printf %s "$KEY" | sha256sum | cut -d' ' -f1; unset KEY
+  # macOS: use `shasum -a 256 | cut -d' ' -f1` in place of sha256sum
   ```
 
   ```json
