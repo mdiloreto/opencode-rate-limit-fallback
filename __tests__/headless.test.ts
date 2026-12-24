@@ -327,14 +327,29 @@ describe('Headless Mode with headlessOnRateLimit: "abort"', () => {
 
 describe('Config Loading with Worktree', () => {
     let mockClient: any;
+    let originalHome: string | undefined;
+    const personalPath = '/home/personal/.opencode/rate-limit-fallback.json';
+
+    // Project and worktree files are read only when the personal file opts in
+    const mockFiles = (files: Record<string, unknown>) => {
+        vi.mocked(existsSync).mockImplementation((path) => String(path) in files);
+        vi.mocked(readFileSync).mockImplementation((path) => JSON.stringify(files[String(path)]));
+    };
 
     beforeEach(() => {
         vi.resetAllMocks();
         mockClient = createTuiClient();
+        originalHome = process.env.HOME;
+        process.env.HOME = '/home/personal';
     });
 
     afterEach(() => {
         vi.clearAllMocks();
+        if (originalHome === undefined) {
+            delete process.env.HOME;
+        } else {
+            process.env.HOME = originalHome;
+        }
     });
 
     it('should load config from worktree when directory has no config', async () => {
@@ -344,11 +359,11 @@ describe('Config Loading with Worktree', () => {
             ],
         };
 
-        // Only worktree path has config
-        vi.mocked(existsSync).mockImplementation((path) => {
-            return String(path) === '/worktree/.opencode/rate-limit-fallback.json';
+        // Only worktree path has a project config; the personal file opts in
+        mockFiles({
+            [personalPath]: { allowProjectConfig: true },
+            '/worktree/.opencode/rate-limit-fallback.json': mockConfig,
         });
-        vi.mocked(readFileSync).mockReturnValue(JSON.stringify(mockConfig));
 
         const result = await RateLimitFallback({
             client: mockClient as any,
@@ -361,6 +376,7 @@ describe('Config Loading with Worktree', () => {
 
         expect(result).toBeDefined();
         expect(result.event).toBeDefined();
+        expect(readFileSync).toHaveBeenCalledWith('/worktree/.opencode/rate-limit-fallback.json', 'utf-8');
     });
 
     it('should prefer worktree config over directory config', async () => {
@@ -370,11 +386,14 @@ describe('Config Loading with Worktree', () => {
             ],
         };
 
-        // worktree path has config (searched first)
-        vi.mocked(existsSync).mockImplementation((path) => {
-            return String(path).includes('/worktree/');
+        // worktree and directory both have config (worktree searched first); the personal file opts in
+        mockFiles({
+            [personalPath]: { allowProjectConfig: true },
+            '/worktree/.opencode/rate-limit-fallback.json': worktreeConfig,
+            '/project/.opencode/rate-limit-fallback.json': {
+                fallbackModels: [{ providerID: "project-provider", modelID: "project-model" }],
+            },
         });
-        vi.mocked(readFileSync).mockReturnValue(JSON.stringify(worktreeConfig));
 
         const result = await RateLimitFallback({
             client: mockClient as any,
@@ -387,6 +406,8 @@ describe('Config Loading with Worktree', () => {
 
         expect(result).toBeDefined();
         expect(result.event).toBeDefined();
+        expect(readFileSync).toHaveBeenCalledWith('/worktree/.opencode/rate-limit-fallback.json', 'utf-8');
+        expect(readFileSync).not.toHaveBeenCalledWith('/project/.opencode/rate-limit-fallback.json', 'utf-8');
     });
 
     it('should deduplicate paths when worktree equals directory', async () => {

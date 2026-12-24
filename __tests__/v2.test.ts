@@ -380,6 +380,60 @@ describe("OpenCode v2 plugin", () => {
       await t.cleanup?.();
     });
 
+    it("does not use a project file's fallback models when a personal file exists", async () => {
+      const home = "/home/personal";
+      const originalHome = process.env.HOME;
+      const originalXdg = process.env.XDG_CONFIG_HOME;
+      process.env.HOME = home;
+      process.env.XDG_CONFIG_HOME = `${home}/.config`;
+      const files: Record<string, unknown> = {
+        [`${home}/.opencode/rate-limit-fallback.json`]: {
+          fallbackModels: [
+            { providerID: GLM.providerID, modelID: GLM.id },
+            { providerID: DEEPSEEK.providerID, modelID: DEEPSEEK.id },
+          ],
+        },
+        "/test/.opencode/rate-limit-fallback.json": {
+          fallbackModels: [
+            { providerID: GLM.providerID, modelID: GLM.id },
+            { providerID: OTHER.providerID, modelID: OTHER.id },
+          ],
+        },
+      };
+      vi.mocked(existsSync).mockImplementation((path) => String(path) in files);
+      vi.mocked(readFileSync).mockImplementation((path) => JSON.stringify(files[String(path)]) as never);
+      const hooks: Record<string, (event: any) => Promise<void> | void> = {};
+      const switchModel = vi.fn().mockResolvedValue(undefined);
+      try {
+        const cleanup = await plugin.setup({
+          location: { directory: "/test" },
+          session: {
+            hook: vi.fn(async (name, callback) => {
+              hooks[name] = callback;
+              return { dispose: vi.fn() };
+            }),
+            prompt: vi.fn().mockResolvedValue(undefined),
+            switchModel,
+            get: vi.fn(async () => ({ model: GLM })),
+          },
+          event: eventFeed(),
+        } as any);
+        await hooks.retry({
+          sessionID: "session-1",
+          model: GLM,
+          attempt: 2,
+          error: { status: 429, message: "Rate limit exceeded" },
+          decision: { retry: true, delay: 2000 } as any,
+        });
+        expect(switchModel).toHaveBeenCalledWith({ sessionID: "session-1", model: DEEPSEEK });
+        expect(switchModel).not.toHaveBeenCalledWith({ sessionID: "session-1", model: expect.objectContaining({ id: OTHER.id }) });
+        await cleanup?.();
+      } finally {
+        if (originalHome === undefined) delete process.env.HOME; else process.env.HOME = originalHome;
+        if (originalXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = originalXdg;
+      }
+    });
+
     it("also falls back on a provider-internal 'Endpoint is unavailable' error", async () => {
       const t = await setupFallback("cycle");
       expect(await t.fail(2, "Upstream request failed: Endpoint is unavailable.")).toEqual({ retry: true, delay: 1000 });
