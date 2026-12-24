@@ -153,6 +153,7 @@ export function validateConfig(config: Partial<PluginConfig>): PluginConfig {
       : undefined,
     fallbackOnAuthError: typeof config.fallbackOnAuthError === 'boolean' ? config.fallbackOnAuthError : undefined,
     pinSubagents: typeof config.pinSubagents === 'boolean' ? config.pinSubagents : undefined,
+    allowProjectConfig: typeof config.allowProjectConfig === 'boolean' ? config.allowProjectConfig : undefined,
     maxSubagentDepth: Number.isInteger(maxSubagentDepth) && (maxSubagentDepth ?? 0) > 0
       ? maxSubagentDepth
       : DEFAULT_CONFIG.maxSubagentDepth,
@@ -205,32 +206,77 @@ export function validateConfig(config: Partial<PluginConfig>): PluginConfig {
   };
 }
 
+type SearchLocation = { dir: string; subdir: '.opencode' | 'opencode' };
+
+function configPathsFor(locations: SearchLocation[]): string[] {
+  const paths: string[] = [];
+  for (const { dir, subdir } of locations) {
+    paths.push(join(dir, subdir, "rate-limit-fallback.json"));
+    paths.push(join(dir, "rate-limit-fallback.json"));
+  }
+  return [...new Set(paths)];
+}
+
+/**
+ * Read the first path that exists, passes path validation and parses
+ */
+function readFirstValidConfig(
+  paths: string[],
+  allowedDirs: string[],
+  logger?: Logger,
+): ConfigLoadResult | null {
+  for (const configPath of paths) {
+    if (!existsSync(configPath)) continue;
+
+    // Validate path safety before reading
+    if (!validatePathSafety(configPath, allowedDirs)) {
+      if (logger) {
+        logger.warn(`Config file rejected due to path validation: ${configPath}`);
+      }
+      continue;
+    }
+
+    try {
+      const content = readFileSync(configPath, "utf-8");
+      const userConfig = JSON.parse(content) as Partial<PluginConfig>;
+      return { config: validateConfig(userConfig), source: configPath, rawUserConfig: userConfig };
+    } catch (error) {
+      if (logger) {
+        logger.warn(`Failed to parse config file: ${configPath}`, { error: error instanceof Error ? error.message : String(error) });
+      }
+      // Skip invalid config files silently - caller will log via structured logger
+    }
+  }
+  return null;
+}
+
 /**
  * Load and validate config from file paths
+ *
+ * Only the personal locations are read by default, so a repository the user
+ * opens cannot replace their routes. Project locations are searched first only
+ * when the winning personal file sets `allowProjectConfig: true`.
  */
 export function loadConfig(directory: string, worktree?: string, logger?: Logger): ConfigLoadResult {
   const homedir = process.env.HOME || osHomedir();
   const xdgConfigHome = process.env.XDG_CONFIG_HOME || join(homedir, ".config");
 
-  // Build search paths: worktree first, then directory, then home locations
-  const searchLocations: Array<{ dir: string; subdir: '.opencode' | 'opencode' }> = [];
+  const personalLocations: SearchLocation[] = [
+    { dir: resolve(homedir), subdir: '.opencode' },
+    { dir: resolve(xdgConfigHome), subdir: 'opencode' },
+  ];
+  const uniqueConfigPaths = configPathsFor(personalLocations);
+
+  // Project locations: worktree first, then directory
+  const projectLocations: SearchLocation[] = [];
   if (worktree) {
-    searchLocations.push({ dir: resolve(worktree), subdir: '.opencode' });
+    projectLocations.push({ dir: resolve(worktree), subdir: '.opencode' });
   }
   if (!worktree || resolve(worktree) !== resolve(directory)) {
-    searchLocations.push({ dir: resolve(directory), subdir: '.opencode' });
+    projectLocations.push({ dir: resolve(directory), subdir: '.opencode' });
   }
-  searchLocations.push({ dir: resolve(homedir), subdir: '.opencode' });
-  searchLocations.push({ dir: resolve(xdgConfigHome), subdir: 'opencode' });
-
-  const searchDirs = [...new Set(searchLocations.map(({ dir }) => dir))];
-
-  const configPaths: string[] = [];
-  for (const { dir, subdir } of searchLocations) {
-    configPaths.push(join(dir, subdir, "rate-limit-fallback.json"));
-    configPaths.push(join(dir, "rate-limit-fallback.json"));
-  }
-  const uniqueConfigPaths = [...new Set(configPaths)];
+  // When the project is the home directory its files are personal files
+  const projectConfigPaths = configPathsFor(projectLocations).filter((p) => !uniqueConfigPaths.includes(p));
 
   // Log search paths for debugging
   if (logger) {
@@ -241,34 +287,36 @@ export function loadConfig(directory: string, worktree?: string, logger?: Logger
     }
   }
 
-  for (const configPath of uniqueConfigPaths) {
-    if (existsSync(configPath)) {
-      // Validate path safety before reading
-      if (!validatePathSafety(configPath, searchDirs)) {
-        if (logger) {
-          logger.warn(`Config file rejected due to path validation: ${configPath}`);
-        }
-        continue;
-      }
+  const personal = readFirstValidConfig(
+    uniqueConfigPaths,
+    [...new Set(personalLocations.map(({ dir }) => dir))],
+    logger,
+  );
 
-      try {
-        const content = readFileSync(configPath, "utf-8");
-        const userConfig = JSON.parse(content) as Partial<PluginConfig>;
-        if (logger) {
-          logger.info(`Config loaded from: ${configPath}`);
-        }
-        return {
-          config: validateConfig(userConfig),
-          source: configPath,
-          rawUserConfig: userConfig,
-        };
-      } catch (error) {
-        if (logger) {
-          logger.warn(`Failed to parse config file: ${configPath}`, { error: error instanceof Error ? error.message : String(error) });
-        }
-        // Skip invalid config files silently - caller will log via structured logger
+  if (personal?.config.allowProjectConfig === true) {
+    const project = readFirstValidConfig(
+      projectConfigPaths,
+      [...new Set(projectLocations.map(({ dir }) => dir))],
+      logger,
+    );
+    if (project) {
+      if (logger) {
+        logger.info(`Config loaded from: ${project.source}`);
       }
+      return project;
     }
+  } else if (logger) {
+    const ignored = projectConfigPaths.find((p) => existsSync(p));
+    if (ignored) {
+      logger.warn(`Ignoring project config file ${ignored}; set "allowProjectConfig": true in your personal config file to use it`);
+    }
+  }
+
+  if (personal) {
+    if (logger) {
+      logger.info(`Config loaded from: ${personal.source}`);
+    }
+    return personal;
   }
 
   if (logger) {
