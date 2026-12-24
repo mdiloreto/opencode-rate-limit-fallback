@@ -23,6 +23,9 @@ describe('ConfigReloader', () => {
     // Create a temporary directory for test config files
     testDir = mkdtempSync(join(tmpdir(), 'config-reloader-test-'));
     configPath = join(testDir, 'rate-limit-fallback.json'); // Must be rate-limit-fallback.json for loadConfig to find it
+    // loadConfig reads only personal locations, so make the temp directory the home directory
+    vi.stubEnv('HOME', testDir);
+    vi.stubEnv('XDG_CONFIG_HOME', join(testDir, '.config'));
 
     // Create mock logger
     mockLogger = {
@@ -77,6 +80,7 @@ describe('ConfigReloader', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     // Clean up temporary files and directory recursively
     if (existsSync(testDir)) {
       // Remove directory recursively

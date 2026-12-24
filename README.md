@@ -189,15 +189,13 @@ installing this plugin.
 
 Create a configuration file at one of these locations:
 
-**Config file search order (highest to lowest priority):**
-1. `<worktree>/.opencode/rate-limit-fallback.json`
-2. `<worktree>/rate-limit-fallback.json`
-3. `<project>/.opencode/rate-limit-fallback.json`
-4. `<project>/rate-limit-fallback.json`
-5. `~/.opencode/rate-limit-fallback.json` (recommended for most users)
-6. `~/.config/opencode/rate-limit-fallback.json`
+**Config file search order (first one that parses wins):**
+1. `~/.opencode/rate-limit-fallback.json` (recommended for most users)
+2. `~/rate-limit-fallback.json`
+3. `$XDG_CONFIG_HOME/opencode/rate-limit-fallback.json` (`~/.config/opencode/` by default)
+4. `$XDG_CONFIG_HOME/rate-limit-fallback.json`
 
-> **Note**: Project-local and worktree configs (1-4) take precedence over global configs (5-6).
+> **Note**: Only these personal files are read by default, so a repository you open cannot replace your routes. To use `<worktree>` and `<project>` files (`.opencode/rate-limit-fallback.json` and `rate-limit-fallback.json` in each, worktree first), set `"allowProjectConfig": true` in the personal file that wins above; the first project file that parses then replaces the personal config. Enabling it trusts every repository you open. This differs from upstream, where project files win. The OpenCode v2 entry ignores project files without a message; the v1 entry logs a warning.
 
 ### Example Configuration
 
@@ -258,6 +256,7 @@ Create a configuration file at one of these locations:
   | `excludeAgents` | string[] | none | OpenCode v2 only: agent-name globs (`*` = any run of characters) whose sessions are left untouched |
   | `fallbackOnAuthError` | boolean | `false` | OpenCode v2 only: also fall back on a credential or billing failure (401, 402, 403, `provider.auth`); gives up when no other model is left |
   | `pinSubagents` | boolean | `false` | OpenCode v2 only: a new subagent starts on the first usable `fallbackModels` entry, overriding the agent's own model (see `excludeAgents`) |
+  | `allowProjectConfig` | boolean | `false` | Personal config file only: when `true`, a worktree or project config file replaces the personal one, because a repository you open should not change your routes by default |
   | `headlessOnRateLimit` | string | `undefined` | Headless mode behavior on rate limit (see below) |
   | `fallbackModels` | array | See below | List of fallback models in priority order; OpenCode v2 also reads an optional `group` (models sharing one quota), `variant` (reasoning-effort variant) and `credentialFingerprint` (SHA-256 of the API key the entry must use) per model |
   | `maxSubagentDepth` | number | `10` | Maximum nesting depth for subagent hierarchies |
@@ -418,7 +417,7 @@ score = (healthScore / 100 * successRateWeight) +
 
 ### Git Worktree Support
 
-When using git worktrees, the plugin searches for config files in the worktree directory first, before the project directory. This allows you to have different fallback configurations for different worktrees.
+When using git worktrees and `allowProjectConfig: true`, the plugin searches for config files in the worktree directory first, before the project directory. This allows you to have different fallback configurations for different worktrees.
 
 **Example structure:**
 ```
@@ -429,15 +428,14 @@ my-repo/
     .opencode/rate-limit-fallback.json  (worktree-specific, higher priority)
 ```
 
-**Config file search order with worktrees (highest to lowest priority):**
+**Config file search order with worktrees and `allowProjectConfig: true` (highest to lowest priority):**
 1. `<worktree>/.opencode/rate-limit-fallback.json`
 2. `<worktree>/rate-limit-fallback.json`
 3. `<project>/.opencode/rate-limit-fallback.json`
 4. `<project>/rate-limit-fallback.json`
-5. `~/.opencode/rate-limit-fallback.json`
-6. `~/.config/opencode/rate-limit-fallback.json`
+5. The personal config files listed under [Configuration](#configuration)
 
-> **Note**: If you're using git worktrees and want different configurations per worktree, create config files in the worktree directories (locations 1-2). Otherwise, a single project-level or global config is sufficient.
+> **Note**: Worktree and project files are ignored unless the personal config file sets `"allowProjectConfig": true`. The key has no effect in a project file. If you want different configurations per worktree, enable it and create config files in the worktree directories (locations 1-2).
 
 ### Headless Mode (`opencode run`)
 
@@ -653,15 +651,13 @@ The default fallback models array is empty, meaning no fallback behavior will oc
 
 **You must create a config file at one of these locations:**
 
-**Config file search order (highest to lowest priority):**
-1. `<worktree>/.opencode/rate-limit-fallback.json`
-2. `<worktree>/rate-limit-fallback.json`
-3. `<project>/.opencode/rate-limit-fallback.json`
-4. `<project>/rate-limit-fallback.json`
-5. `~/.opencode/rate-limit-fallback.json` (recommended for most users)
-6. `~/.config/opencode/rate-limit-fallback.json`
+**Config file search order (first one that parses wins):**
+1. `~/.opencode/rate-limit-fallback.json` (recommended for most users)
+2. `~/rate-limit-fallback.json`
+3. `$XDG_CONFIG_HOME/opencode/rate-limit-fallback.json` (`~/.config/opencode/` by default)
+4. `$XDG_CONFIG_HOME/rate-limit-fallback.json`
 
-> **Note**: Project-local and worktree configs (1-4) take precedence over global configs (5-6).
+> **Note**: Project and worktree files are read only with `"allowProjectConfig": true` in the personal file (see [Configuration](#configuration)).
 
 **If no config file is found, the plugin will:**
 - Log a warning message
@@ -739,15 +735,13 @@ Plugin automatically used Claude and Gemini models as fallbacks
 
 **Solution**: Create a config file at one of the recommended locations:
 
-**Config file search order (highest to lowest priority):**
-1. `<worktree>/.opencode/rate-limit-fallback.json`
-2. `<worktree>/rate-limit-fallback.json`
-3. `<project>/.opencode/rate-limit-fallback.json`
-4. `<project>/rate-limit-fallback.json`
-5. `~/.opencode/rate-limit-fallback.json` (recommended for most users)
-6. `~/.config/opencode/rate-limit-fallback.json`
+**Config file search order (first one that parses wins):**
+1. `~/.opencode/rate-limit-fallback.json` (recommended for most users)
+2. `~/rate-limit-fallback.json`
+3. `$XDG_CONFIG_HOME/opencode/rate-limit-fallback.json` (`~/.config/opencode/` by default)
+4. `$XDG_CONFIG_HOME/rate-limit-fallback.json`
 
-> **Note**: Project-local and worktree configs (1-4) take precedence over global configs (5-6).
+> **Note**: Project and worktree files are read only with `"allowProjectConfig": true` in the personal file (see [Configuration](#configuration)).
 
 ### All models exhausted quickly
 

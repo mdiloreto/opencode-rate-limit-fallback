@@ -342,6 +342,8 @@ export interface PluginConfig {
   fallbackOnAuthError?: boolean;
   /** OpenCode v2 only: a new subagent starts on the first usable fallback model. */
   pinSubagents?: boolean;
+  /** Personal config file only: when `true`, a worktree or project config file replaces this one. Default `false`. */
+  allowProjectConfig?: boolean;
   headlessOnRateLimit?: HeadlessOnRateLimit;
   maxSubagentDepth?: number;
   enableSubagentFallback?: boolean;
@@ -654,11 +656,13 @@ export type PluginContext = {
  * when not wanted) and makes configuration errors obvious immediately.
  *
  * Users must create a config file in one of these locations:
- * - <worktree>/.opencode/rate-limit-fallback.json
- * - <directory>/.opencode/rate-limit-fallback.json
- * - <directory>/rate-limit-fallback.json
  * - ~/.opencode/rate-limit-fallback.json
+ * - ~/rate-limit-fallback.json
  * - $XDG_CONFIG_HOME/opencode/rate-limit-fallback.json
+ * - $XDG_CONFIG_HOME/rate-limit-fallback.json
+ *
+ * Worktree and project files are read only when the personal file sets
+ * `allowProjectConfig: true`.
  */
 export const DEFAULT_FALLBACK_MODELS: FallbackModel[] = [];
 

@@ -68,6 +68,183 @@ describe('config utilities', () => {
     expect(result.config.cooldownMs).toBe(45678);
   });
 
+  describe('personal-only search', () => {
+    let home: string;
+    let worktree: string;
+    let project: string;
+
+    const write = (dir: string, subdir: string | null, content: unknown) => {
+      const target = subdir ? join(dir, subdir) : dir;
+      mkdirSync(target, { recursive: true });
+      const path = join(target, 'rate-limit-fallback.json');
+      writeFileSync(path, typeof content === 'string' ? content : JSON.stringify(content));
+      return path;
+    };
+    const model = (id: string) => ({ providerID: 'p', modelID: id });
+    const makeLogger = () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() });
+
+    beforeEach(() => {
+      home = join(testRoot, 'home');
+      worktree = join(testRoot, 'worktree');
+      project = join(testRoot, 'project');
+      mkdirSync(home, { recursive: true });
+      vi.stubEnv('HOME', home);
+      vi.stubEnv('XDG_CONFIG_HOME', join(home, '.config'));
+    });
+
+    it('ignores worktree and project files when a personal file exists', () => {
+      const personal = write(home, '.opencode', { fallbackModels: [model('personal')] });
+      write(worktree, '.opencode', { fallbackModels: [model('worktree')] });
+      write(project, null, { fallbackModels: [model('project')] });
+
+      const result = loadConfig(project, worktree);
+
+      expect(result.source).toBe(personal);
+      expect(result.config.fallbackModels).toEqual([model('personal')]);
+    });
+
+    it('ignores worktree and project files when no personal file exists', () => {
+      write(worktree, '.opencode', { fallbackModels: [model('worktree')] });
+      write(project, '.opencode', { fallbackModels: [model('project')] });
+
+      const result = loadConfig(project, worktree);
+
+      expect(result.source).toBeNull();
+      expect(result.config.fallbackModels).toEqual([]);
+    });
+
+    it('reads the personal locations in order', () => {
+      const xdgRoot = write(join(home, '.config'), null, { cooldownMs: 4 });
+      const xdgOpencode = write(join(home, '.config'), 'opencode', { cooldownMs: 3 });
+      const homeRoot = write(home, null, { cooldownMs: 2 });
+      const homeOpencode = write(home, '.opencode', { cooldownMs: 1 });
+
+      expect(loadConfig(project).source).toBe(homeOpencode);
+      rmSync(homeOpencode);
+      expect(loadConfig(project).source).toBe(homeRoot);
+      rmSync(homeRoot);
+      expect(loadConfig(project).source).toBe(xdgOpencode);
+      rmSync(xdgOpencode);
+      expect(loadConfig(project).source).toBe(xdgRoot);
+    });
+
+    it('with allowProjectConfig uses the worktree, then the project, then the personal file', () => {
+      const personal = write(home, '.opencode', { allowProjectConfig: true, fallbackModels: [model('personal')] });
+      const worktreePath = write(worktree, '.opencode', { fallbackModels: [model('worktree')] });
+      const projectPath = write(project, '.opencode', { fallbackModels: [model('project')] });
+
+      expect(loadConfig(project, worktree).source).toBe(worktreePath);
+      expect(loadConfig(project, worktree).config.fallbackModels).toEqual([model('worktree')]);
+      rmSync(worktreePath);
+      expect(loadConfig(project, worktree).source).toBe(projectPath);
+      rmSync(projectPath);
+      const result = loadConfig(project, worktree);
+      expect(result.source).toBe(personal);
+      expect(result.config.fallbackModels).toEqual([model('personal')]);
+    });
+
+    it('with allowProjectConfig a malformed project file falls through to the personal file', () => {
+      const personal = write(home, '.opencode', { allowProjectConfig: true, fallbackModels: [model('personal')] });
+      write(project, '.opencode', '{ not json');
+
+      const result = loadConfig(project);
+
+      expect(result.source).toBe(personal);
+      expect(result.config.fallbackModels).toEqual([model('personal')]);
+    });
+
+    it('skips a personal or project file that holds null', () => {
+      write(home, '.opencode', 'null');
+      const personal = write(home, null, { allowProjectConfig: true, cooldownMs: 7 });
+      write(project, '.opencode', 'null');
+
+      const result = loadConfig(project);
+
+      expect(result.source).toBe(personal);
+      expect(result.config.cooldownMs).toBe(7);
+    });
+
+    it('a project file cannot enable itself', () => {
+      const personal = write(home, '.opencode', { fallbackModels: [model('personal')] });
+      write(project, '.opencode', { allowProjectConfig: true, fallbackModels: [model('project')] });
+
+      const result = loadConfig(project);
+
+      expect(result.source).toBe(personal);
+      expect(result.config.fallbackModels).toEqual([model('personal')]);
+    });
+
+    it('a project file cannot enable itself when there is no personal file', () => {
+      write(project, '.opencode', { allowProjectConfig: true, fallbackModels: [model('project')] });
+
+      expect(loadConfig(project).source).toBeNull();
+    });
+
+    it('counts the key only in the winning personal file', () => {
+      const winner = write(home, '.opencode', { fallbackModels: [model('personal')] });
+      write(home, null, { allowProjectConfig: true });
+      write(project, '.opencode', { fallbackModels: [model('project')] });
+
+      expect(loadConfig(project).source).toBe(winner);
+    });
+
+    it('does not enable project config for a string "true"', () => {
+      const personal = write(home, '.opencode', { allowProjectConfig: 'true', fallbackModels: [model('personal')] });
+      write(project, '.opencode', { fallbackModels: [model('project')] });
+
+      const result = loadConfig(project);
+
+      expect(result.source).toBe(personal);
+      expect(result.config.allowProjectConfig).toBeUndefined();
+    });
+
+    it('warns once, naming the first ignored path and the key', () => {
+      write(home, '.opencode', { fallbackModels: [model('personal')] });
+      const first = write(worktree, '.opencode', { fallbackModels: [model('worktree')] });
+      write(project, '.opencode', { fallbackModels: [model('project')] });
+      const logger = makeLogger();
+
+      loadConfig(project, worktree, logger as never);
+
+      const ignored = logger.warn.mock.calls.filter(([message]) => String(message).includes('Ignoring project config'));
+      expect(ignored).toHaveLength(1);
+      expect(ignored[0][0]).toContain(first);
+      expect(ignored[0][0]).toContain('allowProjectConfig');
+    });
+
+    it('does not warn when no project file exists or the opt-in is on', () => {
+      write(home, '.opencode', { fallbackModels: [model('personal')] });
+      const logger = makeLogger();
+      loadConfig(project, worktree, logger as never);
+      expect(logger.warn).not.toHaveBeenCalled();
+
+      write(home, '.opencode', { allowProjectConfig: true });
+      write(project, '.opencode', { cooldownMs: 1 });
+      loadConfig(project, worktree, logger as never);
+      expect(logger.warn).not.toHaveBeenCalled();
+    });
+
+    it('treats a project directory equal to home as personal, not as a project file', () => {
+      const personal = write(home, '.opencode', { fallbackModels: [model('personal')] });
+      const logger = makeLogger();
+
+      const result = loadConfig(home, home, logger as never);
+
+      expect(result.source).toBe(personal);
+      expect(logger.warn).not.toHaveBeenCalled();
+    });
+
+    it('lists only personal locations when no config is found', () => {
+      const logger = makeLogger();
+
+      loadConfig(project, worktree, logger as never);
+
+      const listed = logger.warn.mock.calls.map(([message]) => String(message)).filter((m) => m.startsWith('  - '));
+      expect(listed).toHaveLength(4);
+      expect(listed.some((m) => m.includes(project) || m.includes(worktree))).toBe(false);
+    });
+  });
+
   it('filters invalid ignore pattern entries before runtime matching', () => {
     const config = validateConfig({
       errorPatterns: {
