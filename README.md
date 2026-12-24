@@ -195,7 +195,7 @@ Create a configuration file at one of these locations:
 3. `$XDG_CONFIG_HOME/opencode/rate-limit-fallback.json` (`~/.config/opencode/` by default)
 4. `$XDG_CONFIG_HOME/rate-limit-fallback.json`
 
-> **Note**: Only these personal files are read by default, so a repository you open cannot replace your routes. To use `<worktree>` and `<project>` files (`.opencode/rate-limit-fallback.json` and `rate-limit-fallback.json` in each, worktree first), set `"allowProjectConfig": true` in the personal file that wins above; the first project file that parses then replaces the personal config. This differs from upstream, where project files win. The OpenCode v2 entry ignores project files without a message; the v1 entry logs a warning.
+> **Note**: Only these personal files are read by default, so a repository you open cannot replace your routes. To use `<worktree>` and `<project>` files (`.opencode/rate-limit-fallback.json` and `rate-limit-fallback.json` in each, worktree first), set `"allowProjectConfig": true` in the personal file that wins above; the first project file that parses then replaces the personal config. Enabling it trusts every repository you open. This differs from upstream, where project files win. The OpenCode v2 entry ignores project files without a message; the v1 entry logs a warning.
 
 ### Example Configuration
 
